@@ -187,6 +187,23 @@ end
 ---------------------------------------------------------------------------
 -- Group helpers
 ---------------------------------------------------------------------------
+-- Friends (character or Battle.net) and guildmates: kept out of the rating window.
+local function IsFriendOrGuildmate(unit)
+    if not unit then return false end
+    local ok, result = pcall(function()
+        if UnitIsInMyGuild and UnitIsInMyGuild(unit) then return true end
+        local guid = UnitGUID(unit)
+        if not guid or IsSecret(guid) then return false end
+        if C_FriendList and C_FriendList.IsFriend and C_FriendList.IsFriend(guid) then return true end
+        if C_BattleNet and C_BattleNet.GetAccountInfoByGUID then
+            local info = C_BattleNet.GetAccountInfoByGUID(guid)
+            if info and info.isFriend then return true end
+        end
+        return false
+    end)
+    return ok and result == true
+end
+
 local function GetGroupMembers()
     local list = {}
     local prefix, n
@@ -201,7 +218,8 @@ local function GetGroupMembers()
             local key, display = UnitKey(unit)
             if key then
                 local _, class = UnitClass(unit)
-                list[#list + 1] = { key = key, display = display, class = class, unit = unit }
+                list[#list + 1] = { key = key, display = display, class = class, unit = unit,
+                                    friend = IsFriendOrGuildmate(unit) }
             end
         end
     end
@@ -409,6 +427,9 @@ local function CreateFeedback()
 
     f.hint = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
     f.hint:SetPoint("BOTTOMLEFT", 16, 16)
+    f.hint:SetWidth(270)
+    f.hint:SetJustifyH("LEFT")
+    f.hint:SetWordWrap(false)
     f.hint:SetText("Only players with an icon selected are saved.")
 
     f.save = MakeButton(f, "Save")
@@ -433,13 +454,32 @@ local function CreateFeedback()
     return f
 end
 
-local function ShowFeedback(members, runInfo)
+local function ShowFeedback(members, runInfo, manual)
+    local skipped = 0
+    if members and PlayerNotesDB.settings.skipFriends then
+        local filtered = {}
+        for _, m in ipairs(members) do
+            if m.friend then skipped = skipped + 1 else filtered[#filtered + 1] = m end
+        end
+        if #filtered == 0 and skipped > 0 then
+            if manual then
+                Print("Everyone in this group is a friend or guildmate, so there's no one to rate. Type /pn friends to include them.")
+            end
+            return
+        end
+        members = filtered
+    end
     if not members or #members == 0 then
         Print("No group members to rate.")
         return
     end
     feedback = feedback or CreateFeedback()
     feedback.run = runInfo
+    if skipped > 0 then
+        feedback.hint:SetText(skipped .. " friend(s) or guildmate(s) hidden")
+    else
+        feedback.hint:SetText("Only players with an icon selected are saved.")
+    end
     local title = feedback.TitleText
     if title then
         title:SetText(runInfo and ("Rate your group: " .. runInfo.d) or "Rate your group")
@@ -947,6 +987,7 @@ local function Help()
     print("  /pn print  — print all notes to chat")
     print("  /pn minimap  — show/hide the minimap button")
     print("  /pn delete Name-Realm  — remove a note")
+    print("  /pn friends  — show/hide friends and guildmates in the rating window")
     print("  /pn track  — toggle recording everyone you group with (not just rated players)")
     print("  /pn auto  — toggle the automatic post-dungeon prompt")
     print("  /pn warn  — toggle the big on-screen reminder")
@@ -975,9 +1016,9 @@ SlashCmdList.PLAYERNOTES = function(msg)
     elseif cmd == "feedback" or cmd == "fb" then
         if IsInGroup() then
             local inside = run.inside and run.name
-            ShowFeedback(GetGroupMembers(), inside and { d = run.name, t = time(), bosses = run.bosses } or nil)
+            ShowFeedback(GetGroupMembers(), inside and { d = run.name, t = time(), bosses = run.bosses } or nil, true)
         else
-            ShowFeedback(lastMembers, lastRun)
+            ShowFeedback(lastMembers, lastRun, true)
         end
     elseif cmd == "list" then
         ToggleList()
@@ -1004,6 +1045,9 @@ SlashCmdList.PLAYERNOTES = function(msg)
         PlayerNotesDB.settings.hideMinimap = not PlayerNotesDB.settings.hideMinimap
         if minimapButton then minimapButton:SetShown(not PlayerNotesDB.settings.hideMinimap) end
         Print("Minimap button " .. (PlayerNotesDB.settings.hideMinimap and "hidden" or "shown"))
+    elseif cmd == "friends" then
+        PlayerNotesDB.settings.skipFriends = not PlayerNotesDB.settings.skipFriends
+        Print("Friends and guildmates in the rating window: " .. (PlayerNotesDB.settings.skipFriends and "HIDDEN" or "SHOWN"))
     elseif cmd == "track" then
         PlayerNotesDB.settings.trackAll = not PlayerNotesDB.settings.trackAll
         Print("Recording everyone you group with " .. (PlayerNotesDB.settings.trackAll and "ON" or "OFF (only players you rate)"))
@@ -1034,6 +1078,7 @@ ev:SetScript("OnEvent", function(self, event, ...)
         if s.autoFeedback == nil then s.autoFeedback = true end
         if s.raidWarning == nil then s.raidWarning = true end
         if s.trackAll == nil then s.trackAll = true end
+        if s.skipFriends == nil then s.skipFriends = true end
 
         SetupTooltip()
         SetupMenus()

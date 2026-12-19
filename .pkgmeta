@@ -1,5 +1,7 @@
 package-as: PlayerNotes
 
+manual-changelog: CHANGELOG.md
+
 ignore:
   - .github
   - PlayerNotes-logo-400.png

@@ -13,7 +13,7 @@ when they group with you again, and rate your group after a dungeon.
 ## SavedVariables `PlayerNotesDB` (account-wide)
 - `players[Name-Realm]` — rating, note, level/race/class/guild, group count,
   last seen (time/place), dungeon history (keep last 15 runs).
-- `settings` — `autoFeedback`, `raidWarning`, `trackAll` (all default true),
+- `settings` — `autoFeedback`, `raidWarning`, `trackAll`, `skipFriends` (all default true),
   plus minimap settings.
 - Player keys are always `Name-Realm`; never build a key from a secret value.
 
@@ -22,9 +22,11 @@ when they group with you again, and rate your group after a dungeon.
   inside, AND (a boss died OR 10+ minutes inside). Release-spirit doesn't count.
 - Details unreadable in combat are skipped and filled in on PLAYER_REGEN_ENABLED.
 - Negative-rated players trigger a warning sound.
+- Friends (incl. Battle.net) and guildmates are left out of the rating window
+  (`skipFriends`, `/pn friends`); if everyone is, the window doesn't open.
 - Entry points: right-click menu "Add player note", `/pn`, minimap button,
   addon compartment (`PlayerNotes_OnCompartmentClick`).
 
 ## Slash: `/pn`, `/playernotes` — add, feedback, list, print, delete, track,
-auto, warn, minimap, help.
-No CHANGELOG.md yet.
+friends, auto, warn, minimap, help.
+CHANGELOG.md: one `## <version>` section per release.
