@@ -24,10 +24,12 @@ when they group with you again, and rate your group after a dungeon.
 - Negative-rated players trigger a warning sound.
 - Friends (incl. Battle.net) and guildmates are left out of the rating window,
   tooltips and group reminders (`skipFriends`, `/pn friends`); if everyone is,
-  the rating window doesn't open. Their data is still recorded.
+  the rating window doesn't open. Their data is still recorded. Detection is
+  by name (cached guild roster + friends + Battle.net game accounts), then
+  guild-name compare, then unit APIs; `/pn check` shows the result for target.
 - Entry points: right-click menu "Add player note", `/pn`, minimap button,
   addon compartment (`PlayerNotes_OnCompartmentClick`).
 
 ## Slash: `/pn`, `/playernotes` — add, feedback, list, print, delete, track,
-friends, auto, warn, minimap, help.
+friends, check, auto, warn, minimap, help.
 CHANGELOG.md: one `## <version>` section per release.

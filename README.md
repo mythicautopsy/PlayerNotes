@@ -36,6 +36,7 @@ You can always open the window yourself with `/pn feedback`.
 | `/pn print` | Print all notes to chat |
 | `/pn delete Name-Realm` | Remove a player |
 | `/pn friends` | Show or hide friends and guildmates in the rating window, tooltips and reminders (hidden by default) |
+| `/pn check` | Check whether your target counts as a friend or guildmate |
 | `/pn track` | Turn recording everyone you group with on or off (default on). Off means only players you rate are saved |
 | `/pn auto` | Turn the automatic after-dungeon window on or off |
 | `/pn warn` | Turn the big on-screen reminder on or off |

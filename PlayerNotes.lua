@@ -187,21 +187,84 @@ end
 ---------------------------------------------------------------------------
 -- Group helpers
 ---------------------------------------------------------------------------
--- Friends (character or Battle.net) and guildmates: kept out of the rating window.
-local function IsFriendOrGuildmate(unit)
-    if not unit then return false end
-    local ok, result = pcall(function()
-        if UnitIsInMyGuild and UnitIsInMyGuild(unit) then return true end
-        local guid = UnitGUID(unit)
-        if not guid or IsSecret(guid) then return false end
-        if C_FriendList and C_FriendList.IsFriend and C_FriendList.IsFriend(guid) then return true end
+-- Friends (character or Battle.net) and guildmates: kept out of the rating window,
+-- tooltips and reminders. Checked by name against a cached list of your guild
+-- roster and friends (works even when unit-based checks are blocked), plus a
+-- guild-name comparison and the unit checks as backups.
+local social = { keys = {}, dirty = true, guild = nil }
+
+local function RebuildSocial()
+    social.dirty = false
+    wipe(social.keys)
+    social.guild = SafeVal((GetGuildInfo("player")))
+    pcall(function()
+        if IsInGuild() and GetNumGuildMembers and GetGuildRosterInfo then
+            for i = 1, GetNumGuildMembers() do
+                local fullName = GetGuildRosterInfo(i)
+                local key = fullName and KeyFromText(fullName)
+                if key then social.keys[key] = "guild" end
+            end
+        end
+    end)
+    pcall(function()
+        if C_FriendList and C_FriendList.GetNumFriends then
+            for i = 1, C_FriendList.GetNumFriends() do
+                local info = C_FriendList.GetFriendInfoByIndex(i)
+                local key = info and info.name and KeyFromText(info.name)
+                if key then social.keys[key] = "friend" end
+            end
+        end
+    end)
+    pcall(function()
+        if BNGetNumFriends and C_BattleNet and C_BattleNet.GetFriendNumGameAccounts then
+            for i = 1, BNGetNumFriends() do
+                for j = 1, C_BattleNet.GetFriendNumGameAccounts(i) do
+                    local g = C_BattleNet.GetFriendGameAccountInfo(i, j)
+                    local name, realm = g and SafeVal(g.characterName), g and SafeVal(g.realmName)
+                    if name and name ~= "" then
+                        social.keys[(MakeKey(name, realm))] = "bnet"
+                    end
+                end
+            end
+        end
+    end)
+end
+
+local function RequestSocialData()
+    pcall(function()
+        if C_GuildInfo and C_GuildInfo.GuildRoster then C_GuildInfo.GuildRoster()
+        elseif GuildRoster then GuildRoster() end
+    end)
+    pcall(function()
+        if C_FriendList and C_FriendList.ShowFriends then C_FriendList.ShowFriends() end
+    end)
+    social.dirty = true
+end
+
+-- Returns "guild", "friend" or "bnet" (why they count), or nil.
+local function SocialReason(unit)
+    if not unit or IsSecret(unit) then return nil end
+    if social.dirty then RebuildSocial() end
+    local key = UnitKey(unit)
+    if key and social.keys[key] then return social.keys[key] end
+    local ok, reason = pcall(function()
+        local theirGuild = SafeVal((GetGuildInfo(unit)))
+        if theirGuild and social.guild and theirGuild == social.guild then return "guild" end
+        if UnitIsInMyGuild and UnitIsInMyGuild(unit) == true then return "guild" end
+        local guid = SafeVal(UnitGUID(unit))
+        if not guid then return nil end
+        if C_FriendList and C_FriendList.IsFriend and C_FriendList.IsFriend(guid) == true then return "friend" end
         if C_BattleNet and C_BattleNet.GetAccountInfoByGUID then
             local info = C_BattleNet.GetAccountInfoByGUID(guid)
-            if info and info.isFriend then return true end
+            if info and info.isFriend == true then return "bnet" end
         end
-        return false
+        return nil
     end)
-    return ok and result == true
+    return ok and reason or nil
+end
+
+local function IsFriendOrGuildmate(unit)
+    return SocialReason(unit) ~= nil
 end
 
 local function GetGroupMembers()
@@ -990,6 +1053,7 @@ local function Help()
     print("  /pn print  — print all notes to chat")
     print("  /pn minimap  — show/hide the minimap button")
     print("  /pn delete Name-Realm  — remove a note")
+    print("  /pn check  — check whether your target counts as a friend or guildmate")
     print("  /pn friends  — show/hide friends and guildmates (rating window, tooltips, reminders)")
     print("  /pn track  — toggle recording everyone you group with (not just rated players)")
     print("  /pn auto  — toggle the automatic post-dungeon prompt")
@@ -1048,6 +1112,18 @@ SlashCmdList.PLAYERNOTES = function(msg)
         PlayerNotesDB.settings.hideMinimap = not PlayerNotesDB.settings.hideMinimap
         if minimapButton then minimapButton:SetShown(not PlayerNotesDB.settings.hideMinimap) end
         Print("Minimap button " .. (PlayerNotesDB.settings.hideMinimap and "hidden" or "shown"))
+    elseif cmd == "check" then
+        RequestSocialData()
+        RebuildSocial()
+        local n = 0
+        for _ in pairs(social.keys) do n = n + 1 end
+        Print("Known guildmates and friends: " .. n .. (social.guild and (" (your guild: " .. social.guild .. ")") or " (not in a guild)"))
+        if UnitExists("target") and UnitIsPlayer("target") then
+            local _, display = UnitKey("target")
+            local reason = SocialReason("target")
+            local why = { guild = "guildmate", friend = "friend", bnet = "Battle.net friend" }
+            Print((display or "Target") .. ": " .. (reason and ("|cff40ff40" .. why[reason] .. " - hidden|r") or "|cffffd100not a friend or guildmate|r"))
+        end
     elseif cmd == "friends" then
         PlayerNotesDB.settings.skipFriends = not PlayerNotesDB.settings.skipFriends
         Print("Friends and guildmates (rating window, tooltips, reminders): " .. (PlayerNotesDB.settings.skipFriends and "HIDDEN" or "SHOWN"))
@@ -1094,8 +1170,18 @@ ev:SetScript("OnEvent", function(self, event, ...)
         self:RegisterEvent("BOSS_KILL")
         pcall(self.RegisterEvent, self, "LFG_COMPLETION_REWARD") -- only if Forever has a Dungeon Finder
         self:RegisterEvent("PLAYER_REGEN_ENABLED")
+        for _, e in ipairs({ "GUILD_ROSTER_UPDATE", "PLAYER_GUILD_UPDATE", "FRIENDLIST_UPDATE",
+                             "BN_FRIEND_LIST_SIZE_CHANGED", "BN_FRIEND_INFO_CHANGED", "BN_CONNECTED" }) do
+            pcall(self.RegisterEvent, self, e)
+        end
+        RequestSocialData()
         self:UnregisterEvent("ADDON_LOADED")
         UpdateInstanceState()
+    elseif event == "GUILD_ROSTER_UPDATE" or event == "FRIENDLIST_UPDATE"
+        or event == "BN_FRIEND_LIST_SIZE_CHANGED" or event == "BN_FRIEND_INFO_CHANGED" or event == "BN_CONNECTED" then
+        social.dirty = true
+    elseif event == "PLAYER_GUILD_UPDATE" then
+        RequestSocialData()
     elseif event == "GROUP_ROSTER_UPDATE" then
         ScheduleCheck()
         OnRosterChanged()
