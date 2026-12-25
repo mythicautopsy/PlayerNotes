@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.4.1
+- Friends and guildmates no longer get PlayerNotes lines on their tooltips.
+- No reminder (chat message, on-screen warning or sound) when a friend or guildmate joins your group.
+- `/pn friends` now turns the rating window, tooltips and reminders back on for them.
+
 ## 1.4.0
 - Friends (including Battle.net friends) and guildmates no longer appear in the "Rate your group" window. If your whole group is friends or guildmates, the window doesn't open.
 - New command `/pn friends` to show them in the window again.

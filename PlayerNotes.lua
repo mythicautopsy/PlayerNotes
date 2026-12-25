@@ -791,11 +791,13 @@ local function CheckGroup()
     end
     local negative = false
     local track = PlayerNotesDB.settings.trackAll
+    local skipFriends = PlayerNotesDB.settings.skipFriends
     for _, m in ipairs(GetGroupMembers()) do
         local e = GetEntry(m.key)
         local first = not reminded[m.key]
         reminded[m.key] = true
-        if e and e.rating and first then
+        -- no reminder (chat, on-screen or sound) for friends and guildmates
+        if e and e.rating and first and not (skipFriends and m.friend) then
             local msg = Icon(e.rating, 16) .. " " .. ColorName(m.display, m.class) .. " — "
                 .. ((e.note and e.note ~= "") and e.note or RATINGS[e.rating].label)
             local lastR = e.runs and e.runs[1]
@@ -928,6 +930,7 @@ local function AddTooltipLine(tooltip)
     local e = key and GetEntry(key)
     if not e then return end
     RecordUnit(unit, false, false) -- keep level/guild fresh
+    if PlayerNotesDB.settings.skipFriends and IsFriendOrGuildmate(unit) then return end
     if e.rating then
         tooltip:AddLine(EntryText(e), 1, 1, 1, true)
     end
@@ -987,7 +990,7 @@ local function Help()
     print("  /pn print  — print all notes to chat")
     print("  /pn minimap  — show/hide the minimap button")
     print("  /pn delete Name-Realm  — remove a note")
-    print("  /pn friends  — show/hide friends and guildmates in the rating window")
+    print("  /pn friends  — show/hide friends and guildmates (rating window, tooltips, reminders)")
     print("  /pn track  — toggle recording everyone you group with (not just rated players)")
     print("  /pn auto  — toggle the automatic post-dungeon prompt")
     print("  /pn warn  — toggle the big on-screen reminder")
@@ -1047,7 +1050,7 @@ SlashCmdList.PLAYERNOTES = function(msg)
         Print("Minimap button " .. (PlayerNotesDB.settings.hideMinimap and "hidden" or "shown"))
     elseif cmd == "friends" then
         PlayerNotesDB.settings.skipFriends = not PlayerNotesDB.settings.skipFriends
-        Print("Friends and guildmates in the rating window: " .. (PlayerNotesDB.settings.skipFriends and "HIDDEN" or "SHOWN"))
+        Print("Friends and guildmates (rating window, tooltips, reminders): " .. (PlayerNotesDB.settings.skipFriends and "HIDDEN" or "SHOWN"))
     elseif cmd == "track" then
         PlayerNotesDB.settings.trackAll = not PlayerNotesDB.settings.trackAll
         Print("Recording everyone you group with " .. (PlayerNotesDB.settings.trackAll and "ON" or "OFF (only players you rate)"))

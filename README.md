@@ -11,7 +11,7 @@ A simpler take on "I Will Remember You": no setup, no options maze.
 - **Rate anyone in three clicks.** Right-click a player (party frame, target, or their name in chat) and choose **Add player note**. Pick positive, neutral or negative and type a short note (up to 150 characters).
 - **Reminders when you group again.** When a player you've rated joins your group, you get a chat message and a big on-screen warning with your rating and note. Negative ratings also play a warning sound.
 - **Rate your group after a dungeon.** When you finish a dungeon, a "Rate your group" window lists everyone from the run, including people who left partway. Pick an icon and add a note for whoever you like, then save.
-- **Friends and guildmates are left out.** People on your friends list (including Battle.net friends) and members of your guild don't appear in the rating window. If your whole group is friends or guildmates, the window doesn't open at all. You can still rate them by right-clicking, and `/pn friends` brings them back into the window.
+- **Friends and guildmates are left out.** People on your friends list (including Battle.net friends) and members of your guild don't appear in the rating window, don't get PlayerNotes lines on their tooltips and don't trigger a reminder when they join your group. If your whole group is friends or guildmates, the rating window doesn't open at all. You can still rate them by right-clicking, and `/pn friends` turns all of this back on for them.
 - **Player database.** Records level, race, class, guild, how many times you've grouped together, and when and where you last saw each player.
 - **Dungeon history.** Remembers which dungeons you've run with each player, with the date and bosses killed (last 15 runs per player).
 - **Searchable notes list.** Search by name, guild, class, dungeon or note text, and filter by rating. Click any row to edit.
@@ -35,7 +35,7 @@ You can always open the window yourself with `/pn feedback`.
 | `/pn list` | Open your notes list |
 | `/pn print` | Print all notes to chat |
 | `/pn delete Name-Realm` | Remove a player |
-| `/pn friends` | Show or hide friends and guildmates in the rating window (hidden by default) |
+| `/pn friends` | Show or hide friends and guildmates in the rating window, tooltips and reminders (hidden by default) |
 | `/pn track` | Turn recording everyone you group with on or off (default on). Off means only players you rate are saved |
 | `/pn auto` | Turn the automatic after-dungeon window on or off |
 | `/pn warn` | Turn the big on-screen reminder on or off |

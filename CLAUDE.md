@@ -22,8 +22,9 @@ when they group with you again, and rate your group after a dungeon.
   inside, AND (a boss died OR 10+ minutes inside). Release-spirit doesn't count.
 - Details unreadable in combat are skipped and filled in on PLAYER_REGEN_ENABLED.
 - Negative-rated players trigger a warning sound.
-- Friends (incl. Battle.net) and guildmates are left out of the rating window
-  (`skipFriends`, `/pn friends`); if everyone is, the window doesn't open.
+- Friends (incl. Battle.net) and guildmates are left out of the rating window,
+  tooltips and group reminders (`skipFriends`, `/pn friends`); if everyone is,
+  the rating window doesn't open. Their data is still recorded.
 - Entry points: right-click menu "Add player note", `/pn`, minimap button,
   addon compartment (`PlayerNotes_OnCompartmentClick`).
 
