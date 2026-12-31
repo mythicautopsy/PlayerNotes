@@ -6,11 +6,10 @@ local PREFIX = "|cff33ccffPlayerNotes|r: "
 -- Ratings
 ---------------------------------------------------------------------------
 local RATINGS = {
-    [1]  = { label = "Positive", icon = "Interface\\RaidFrame\\ReadyCheck-Ready",    color = "|cff40ff40" },
-    [0]  = { label = "Neutral",  icon = "Interface\\RaidFrame\\ReadyCheck-Waiting",  color = "|cffffd100" },
-    [-1] = { label = "Negative", icon = "Interface\\RaidFrame\\ReadyCheck-NotReady", color = "|cffff4040" },
+    [1]  = { label = "Good", icon = "Interface\\RaidFrame\\ReadyCheck-Ready",    color = "|cff40ff40" },
+    [-1] = { label = "Bad",  icon = "Interface\\RaidFrame\\ReadyCheck-NotReady", color = "|cffff4040" },
 }
-local ORDER = { 1, 0, -1 }
+local ORDER = { 1, -1 } -- good or bad; there's no neutral rating
 local MAX_NOTE = 150
 local ADDON_ICON = "Interface\\Icons\\INV_Misc_Note_01"
 
@@ -193,8 +192,11 @@ end
 -- guild-name comparison and the unit checks as backups.
 local social = { keys = {}, dirty = true, guild = nil }
 
+local PurgeGuildmates -- defined below
+local NotifyDataChanged = function() end -- set to RefreshList once the list exists
 local function RebuildSocial()
     social.dirty = false
+    social.builtAt = GetTime()
     wipe(social.keys)
     social.guild = SafeVal((GetGuildInfo("player")))
     pcall(function()
@@ -228,6 +230,29 @@ local function RebuildSocial()
             end
         end
     end)
+    if not social.purgeQueued and next(social.keys) then
+        social.purgeQueued = true
+        C_Timer.After(1, function() social.purgeQueued = false; PurgeGuildmates() end)
+    end
+end
+
+-- Guildmates aren't kept in PlayerNotes: remove them (and anything shared about
+-- them) whenever the guild roster is read, so people who join your guild drop out too.
+PurgeGuildmates = function()
+    local removed = 0
+    for k in pairs(PlayerNotesDB.players) do
+        if social.keys[k] == "guild" then
+            PlayerNotesDB.players[k] = nil
+            removed = removed + 1
+        end
+    end
+    for k in pairs(PlayerNotesDB.guild or {}) do
+        if social.keys[k] == "guild" then PlayerNotesDB.guild[k] = nil end
+    end
+    if removed > 0 then
+        Print("Removed " .. removed .. " guildmate(s) from your notes. Guildmates aren't kept in PlayerNotes.")
+        NotifyDataChanged()
+    end
 end
 
 local function RequestSocialData()
@@ -281,12 +306,426 @@ local function GetGroupMembers()
             local key, display = UnitKey(unit)
             if key then
                 local _, class = UnitClass(unit)
+                local reason = SocialReason(unit)
                 list[#list + 1] = { key = key, display = display, class = class, unit = unit,
-                                    friend = IsFriendOrGuildmate(unit) }
+                                    friend = reason ~= nil, guildmate = reason == "guild" }
             end
         end
     end
     return list
+end
+
+---------------------------------------------------------------------------
+-- Guild database (on by default): one combined database shared by every
+-- guildmate running PlayerNotes. There's no server, so each copy keeps the
+-- whole database and copies pass along everything they know: ratings (with who
+-- gave them), shared notes, and player details (level, race, class, guild, last
+-- seen) for rated players. You can catch up from any guildmate who is online.
+---------------------------------------------------------------------------
+-- Messages (addon prefix "PlayerNotes", version 2):
+--   H~2~<newest>                      hello: newest local change time ("at")
+--   Q~2~<since>                       "send me everything you stored after <since>" (whisper)
+--   B~2~Rater-Realm~Name-Realm,r,t^.. ratings given by Rater
+--   N~2~Rater-Realm~Name-Realm~t~note note for that rating
+--   I~2~Name-Realm~lvl~CLASS~race~guild~seen   player details
+--   D~2~Rater-Realm~Name-Realm~t      Rater deleted their rating
+-- "t" is when the rater made the rating; "at" is when *this* copy stored it, so
+-- each guildmate can ask "what's new since last time" on the sender's own clock.
+-- Received data: PlayerNotesDB.guild[key] = { name, by = { [raterKey] = { r, t, n, who, at } },
+--                                             info = { level, classFile, race, guild, seen, at } }
+-- Accepted only from people in your guild roster. Nothing is sent in instances or
+-- in combat (Midnight restricts addon messages there): it queues until you're out.
+local COMM_PREFIX = "PlayerNotes"
+local COMM_VERSION = "2"
+local OnGuildDataChanged = function() end -- set to RefreshList once the list exists
+
+local share = { queue = {}, ticker = nil, backoffUntil = 0, helloReplied = {}, lastSyncAt = nil }
+
+local function ShareOn()
+    return PlayerNotesDB.settings.share and IsInGuild()
+end
+
+-- New ratings share their note unless you untick it; notes written before
+-- sharing existed were marked private when you updated (shareNote = false).
+local function ShouldShareNote(e)
+    if e.shareNote == nil then return PlayerNotesDB.settings.shareNotesDefault end
+    return e.shareNote == true
+end
+
+local function Clean(text, max)
+    return ((tostring(text or "")):gsub("[~%^|\r\n,]", " ")):sub(1, max or MAX_NOTE)
+end
+
+local function IsGuildKey(key)
+    if not key then return false end
+    if social.dirty then RebuildSocial() end
+    if social.keys[key] == "guild" then return true end
+    -- not found: the roster may be out of date (e.g. they just joined), so re-read it
+    if not social.builtAt or GetTime() - social.builtAt > 30 then
+        RequestSocialData()
+        RebuildSocial()
+        return social.keys[key] == "guild"
+    end
+    return false
+end
+
+local function MyKey()
+    return (UnitKey("player"))
+end
+
+local function MyName()
+    local _, display = UnitKey("player")
+    return display
+end
+
+local function CanSendNow()
+    if InCombatLockdown() then return false end
+    if IsInInstance() then return false end
+    return GetTime() >= share.backoffUntil
+end
+
+local function SendTick()
+    if #share.queue == 0 then
+        if share.ticker then share.ticker:Cancel(); share.ticker = nil end
+        return
+    end
+    if not CanSendNow() then return end
+    local item = share.queue[1]
+    local ok, res = pcall(C_ChatInfo.SendAddonMessage, COMM_PREFIX, item.msg, item.chan, item.target)
+    -- Success is 0 (or true/nil on older clients); anything else = throttled or refused
+    if ok and (res == nil or res == true or res == 0) then
+        table.remove(share.queue, 1)
+    else
+        item.tries = (item.tries or 0) + 1
+        if item.tries > 5 then table.remove(share.queue, 1) end
+        share.backoffUntil = GetTime() + 5
+    end
+end
+
+local function Enqueue(msg, chan, target)
+    if not (C_ChatInfo and C_ChatInfo.SendAddonMessage) then return end
+    share.queue[#share.queue + 1] = { msg = msg, chan = chan, target = target }
+    if not share.ticker then share.ticker = C_Timer.NewTicker(0.75, SendTick) end
+end
+
+local function GuildEntry(key, create, display)
+    local g = PlayerNotesDB.guild[key]
+    if not g and create then
+        g = { name = display, by = {} }
+        PlayerNotesDB.guild[key] = g
+    end
+    return g
+end
+
+-- Your own details for a player count as shared details when you've rated them.
+local function OwnInfoRecord(e)
+    if not e or not e.rating then return nil end
+    if not (e.level or e.classFile or e.guild) then return nil end
+    return { level = e.level, classFile = e.classFile, race = e.race, guild = e.guild,
+             seen = e.lastSeen or e.updated or 0, at = e.lastSeen or e.updated or 0 }
+end
+
+-- Everything this copy knows that was stored after `since`, ready to send.
+-- Returns ratings grouped by rater, notes, details and deletions.
+local function CollectSince(since, exceptKey)
+    local byRater, notes, infos, dels = {}, {}, {}, {}
+    local me, myName = MyKey(), MyName()
+    local function addRating(raterName, display, r, t)
+        byRater[raterName] = byRater[raterName] or {}
+        table.insert(byRater[raterName], display .. "," .. r .. "," .. t)
+    end
+    for k, e in pairs(PlayerNotesDB.players) do
+        if e.rating and not IsGuildKey(k) then
+            local display = e.name or k
+            if (e.updated or 0) > since then
+                addRating(myName, display, e.rating, e.updated or 0)
+                if ShouldShareNote(e) and e.note and e.note ~= "" then
+                    notes[#notes + 1] = { myName, display, e.updated or 0, e.note }
+                end
+            end
+            local info = OwnInfoRecord(e)
+            if info and info.at > since then infos[k] = { display, info } end
+        end
+    end
+    for k, g in pairs(PlayerNotesDB.guild) do
+        if not IsGuildKey(k) then
+            for raterKey, rec in pairs(g.by) do
+                if (rec.at or 0) > since and raterKey ~= exceptKey and raterKey ~= me then
+                    addRating(rec.who or raterKey, g.name or k, rec.r, rec.t)
+                    if rec.n and rec.n ~= "" then notes[#notes + 1] = { rec.who or raterKey, g.name or k, rec.t, rec.n } end
+                end
+            end
+            if g.info and (g.info.at or 0) > since then
+                local mine = infos[k]
+                if not mine or (g.info.seen or 0) > (mine[2].seen or 0) then infos[k] = { g.name or k, g.info } end
+            end
+        end
+    end
+    for k, t in pairs(PlayerNotesDB.deleted or {}) do
+        if t > since then dels[#dels + 1] = { myName, k, t } end
+    end
+    for id, d in pairs(PlayerNotesDB.guildDeleted or {}) do
+        if (d.at or 0) > since and d.raterKey ~= exceptKey then dels[#dels + 1] = { d.who, d.key, d.t } end
+    end
+    return byRater, notes, infos, dels
+end
+
+local function SendCollected(byRater, notes, infos, dels, chan, target)
+    for raterName, parts in pairs(byRater) do
+        local prefix = "B~" .. COMM_VERSION .. "~" .. raterName .. "~"
+        local buf, len = {}, #prefix
+        for _, part in ipairs(parts) do
+            if len + #part + 1 > 250 then
+                Enqueue(prefix .. table.concat(buf, "^"), chan, target)
+                buf, len = {}, #prefix
+            end
+            buf[#buf + 1] = part
+            len = len + #part + 1
+        end
+        if #buf > 0 then Enqueue(prefix .. table.concat(buf, "^"), chan, target) end
+    end
+    for _, n in ipairs(notes) do
+        Enqueue(("N~%s~%s~%s~%d~%s"):format(COMM_VERSION, n[1], n[2], n[3], Clean(n[4])), chan, target)
+    end
+    for _, item in pairs(infos) do
+        local i = item[2]
+        Enqueue(("I~%s~%s~%s~%s~%s~%s~%d"):format(COMM_VERSION, item[1], i.level or 0, Clean(i.classFile, 20),
+            Clean(i.race, 24), Clean(i.guild, 40), i.seen or 0), chan, target)
+    end
+    for _, d in ipairs(dels) do
+        Enqueue(("D~%s~%s~%s~%d"):format(COMM_VERSION, d[1], d[2], d[3]), chan, target)
+    end
+end
+
+local function NewestAt()
+    local newest = 0
+    local function bump(v) if v and v > newest then newest = v end end
+    for k, e in pairs(PlayerNotesDB.players) do
+        if e.rating and not IsGuildKey(k) then
+            bump(e.updated)
+            local info = OwnInfoRecord(e)
+            if info then bump(info.at) end
+        end
+    end
+    for _, g in pairs(PlayerNotesDB.guild) do
+        for _, rec in pairs(g.by) do bump(rec.at) end
+        if g.info then bump(g.info.at) end
+    end
+    for _, t in pairs(PlayerNotesDB.deleted or {}) do bump(t) end
+    for _, d in pairs(PlayerNotesDB.guildDeleted or {}) do bump(d.at) end
+    return newest
+end
+
+local function SendHello(chan, target)
+    Enqueue("H~" .. COMM_VERSION .. "~" .. NewestAt(), chan, target)
+end
+
+local function StartSync(force)
+    if not ShareOn() then return end
+    if not force and share.lastSyncAt and GetTime() - share.lastSyncAt < 1800 then return end
+    share.lastSyncAt = GetTime()
+    RequestSocialData()
+    SendHello("GUILD")
+end
+
+-- Called after you save one of your ratings: tell online guildmates right away
+local function ShareRating(key)
+    if not ShareOn() or IsGuildKey(key) then return end
+    local e = GetEntry(key)
+    if not (e and e.rating) then return end
+    if PlayerNotesDB.deleted then PlayerNotesDB.deleted[key] = nil end
+    local display, myName = e.name or key, MyName()
+    local byRater = { [myName] = { display .. "," .. e.rating .. "," .. (e.updated or 0) } }
+    local notes = {}
+    if ShouldShareNote(e) and e.note and e.note ~= "" then notes[1] = { myName, display, e.updated or 0, e.note } end
+    local infos = {}
+    local info = OwnInfoRecord(e)
+    if info then infos[key] = { display, info } end
+    SendCollected(byRater, notes, infos, {}, "GUILD")
+end
+
+local function ShareDelete(key, display)
+    PlayerNotesDB.deleted = PlayerNotesDB.deleted or {}
+    PlayerNotesDB.deleted[key] = time()
+    if not ShareOn() or IsGuildKey(key) then return end
+    Enqueue(("D~%s~%s~%s~%d"):format(COMM_VERSION, MyName(), display or key, time()), "GUILD")
+end
+
+local function StoreRating(raterKey, raterName, display, r, t)
+    local key, disp = KeyFromText(display)
+    if not key or key == MyKey() or IsGuildKey(key) then return false end
+    if not RATINGS[r] or not t or t <= 0 or t > time() + 86400 then return false end
+    local tomb = PlayerNotesDB.guildDeleted[key .. "|" .. raterKey]
+    if tomb and tomb.t >= t then return false end
+    local g = GuildEntry(key, true, disp)
+    local old = g.by[raterKey]
+    if old and old.t >= t then return false end
+    g.by[raterKey] = { r = r, t = t, who = raterName, at = time() } -- note (if any) follows in an N message
+    return true
+end
+
+local function StoreInfo(display, level, classFile, race, guild, seen)
+    local key, disp = KeyFromText(display)
+    if not key or key == MyKey() or IsGuildKey(key) then return false end
+    if not seen or seen <= 0 or seen > time() + 86400 then return false end
+    local g = GuildEntry(key, true, disp)
+    if g.info and (g.info.seen or 0) >= seen then return false end
+    g.info = { level = (level and level > 0) and level or nil, classFile = classFile ~= "" and classFile or nil,
+               race = race ~= "" and race or nil, guild = guild ~= "" and guild or nil, seen = seen, at = time() }
+    return true
+end
+
+local OnAddonMessage
+OnAddonMessage = function(prefix, text, channel, sender, retried)
+    if prefix ~= COMM_PREFIX or not ShareOn() then return end
+    if IsSecret(text) or IsSecret(sender) or IsSecret(channel) then return end
+    if channel ~= "GUILD" and channel ~= "WHISPER" then return end
+    local senderKey = KeyFromText(sender)
+    if not senderKey or senderKey == MyKey() then return end
+    if channel == "WHISPER" and not IsGuildKey(senderKey) then -- guild members only
+        if not retried then
+            -- maybe they just joined: refresh the roster and try this message once more
+            RequestSocialData()
+            C_Timer.After(5, function() pcall(OnAddonMessage, prefix, text, channel, sender, true) end)
+        end
+        return
+    end
+
+    local kind, ver, rest = text:match("^(%a)~(%d+)~(.*)$")
+    if not kind or ver ~= COMM_VERSION then return end
+    local changed = false
+
+    if kind == "H" then
+        local theirNewest = tonumber(rest) or 0
+        local known = PlayerNotesDB.guildNewest[senderKey] or 0
+        if theirNewest > known then
+            Enqueue("Q~" .. COMM_VERSION .. "~" .. known, "WHISPER", sender)
+            PlayerNotesDB.guildNewest[senderKey] = theirNewest
+        end
+        -- reply with my own hello once in a while so they can catch up from me
+        local last = share.helloReplied[senderKey]
+        if channel == "GUILD" and (not last or GetTime() - last > 600) then
+            share.helloReplied[senderKey] = GetTime()
+            C_Timer.After(math.random(1, 8), function() SendHello("WHISPER", sender) end)
+        end
+    elseif kind == "Q" then
+        local since = tonumber(rest) or 0
+        local byRater, notes, infos, dels = CollectSince(since, senderKey)
+        SendCollected(byRater, notes, infos, dels, "WHISPER", sender)
+    elseif kind == "B" then
+        local rater, list = rest:match("^([^~]+)~(.*)$")
+        local raterKey, raterName = KeyFromText(rater)
+        if raterKey and raterKey ~= MyKey() then
+            for part in list:gmatch("[^%^]+") do
+                local display, r, t = part:match("^([^,]+),(%-?%d),(%d+)$")
+                if display and StoreRating(raterKey, raterName, display, tonumber(r), tonumber(t)) then
+                    changed = true
+                end
+            end
+        end
+    elseif kind == "N" then
+        local rater, display, t, note = rest:match("^([^~]+)~([^~]+)~(%d+)~(.*)$")
+        local raterKey = rater and KeyFromText(rater)
+        local key = display and KeyFromText(display)
+        local g = key and GuildEntry(key)
+        local rec = g and raterKey and g.by[raterKey]
+        if rec and rec.t == tonumber(t) and rec.n ~= Clean(note) then
+            rec.n = Clean(note)
+            rec.at = time()
+            changed = true
+        end
+    elseif kind == "I" then
+        local display, level, classFile, race, guild, seen = rest:match("^([^~]+)~(%d+)~([^~]*)~([^~]*)~([^~]*)~(%d+)$")
+        if display and StoreInfo(display, tonumber(level), classFile, race, guild, tonumber(seen)) then
+            changed = true
+        end
+    elseif kind == "D" then
+        local rater, display, t = rest:match("^([^~]+)~([^~]+)~(%d+)$")
+        local raterKey, raterName
+        if rater then raterKey, raterName = KeyFromText(rater) end
+        local key = display and KeyFromText(display)
+        t = tonumber(t)
+        if raterKey and key and raterKey ~= MyKey() then
+            local id = key .. "|" .. raterKey
+            local tomb = PlayerNotesDB.guildDeleted[id]
+            if not tomb or tomb.t < t then
+                PlayerNotesDB.guildDeleted[id] = { key = key, raterKey = raterKey, who = raterName, t = t, at = time() }
+                local g = GuildEntry(key)
+                if g and g.by[raterKey] and g.by[raterKey].t <= t then
+                    g.by[raterKey] = nil
+                    if not next(g.by) and not g.info then PlayerNotesDB.guild[key] = nil end
+                    changed = true
+                end
+            end
+        end
+    end
+    if changed then OnGuildDataChanged() end
+end
+
+-- Guild ratings for a player (everyone's but yours), newest first
+local function GuildRatings(key)
+    local g = key and PlayerNotesDB.guild[key]
+    if not g or not PlayerNotesDB.settings.share then return nil end
+    local list, counts = {}, { [1] = 0, [-1] = 0 }
+    for _, rec in pairs(g.by) do
+        if RATINGS[rec.r] then
+            list[#list + 1] = rec
+            counts[rec.r] = counts[rec.r] + 1
+        end
+    end
+    if #list == 0 then return nil end
+    table.sort(list, function(a, b) return a.t > b.t end)
+    return list, counts
+end
+
+local function GuildSummaryText(key)
+    local list, counts = GuildRatings(key)
+    if not list then return "" end
+    local parts = {}
+    for _, r in ipairs(ORDER) do
+        if counts[r] > 0 then parts[#parts + 1] = Icon(r, 12) .. " " .. counts[r] end
+    end
+    return "|cff33ccffGuild:|r " .. table.concat(parts, "  ")
+end
+
+local function GuildLines(key, max)
+    local list = GuildRatings(key)
+    local lines = {}
+    if not list then return lines end
+    max = max or 5
+    for i = 1, math.min(#list, max) do
+        local rec = list[i]
+        lines[#lines + 1] = "  " .. Icon(rec.r, 12) .. " " .. (rec.who or "?")
+            .. ((rec.n and rec.n ~= "") and (": |cffffffff" .. rec.n .. "|r") or "")
+            .. " |cff888888" .. date("%d %b %y", rec.t) .. "|r"
+    end
+    if #list > max then lines[#lines + 1] = "  |cff888888...and " .. (#list - max) .. " more|r" end
+    return lines
+end
+
+local function ClassName(classFile)
+    if not classFile then return nil end
+    local names = LOCALIZED_CLASS_NAMES_MALE
+    return (type(names) == "table" and names[classFile]) or (classFile:sub(1, 1) .. classFile:sub(2):lower())
+end
+
+-- One player's record from the guild database merged with your own: your data
+-- wins, gaps are filled from the newest details a guildmate shared.
+local function GuildView(key)
+    local own = PlayerNotesDB.players[key]
+    local g = PlayerNotesDB.settings.share and PlayerNotesDB.guild[key]
+    if not g then return own end
+    local info = g.info or {}
+    local v = setmetatable({}, { __index = own or {} })
+    v.name = (own and own.name) or g.name
+    v.level = (own and own.level) or info.level
+    v.classFile = (own and own.classFile) or info.classFile
+    v.className = (own and own.className) or ClassName(info.classFile)
+    v.race = (own and own.race) or info.race
+    v.guild = (own and own.guild) or info.guild
+    v.lastSeen = math.max((own and own.lastSeen) or 0, info.seen or 0)
+    if v.lastSeen == 0 then v.lastSeen = nil end
+    return v
 end
 
 ---------------------------------------------------------------------------
@@ -385,9 +824,11 @@ local list -- notes list window (created further down)
 local function RefreshList()
     if list and list:IsShown() then list:Refresh() end
 end
+OnGuildDataChanged = RefreshList
+NotifyDataChanged = RefreshList
 
 local function CreateEditor()
-    local f = MakeWindow("PlayerNotesEditor", 360, 205, "Player Note")
+    local f = MakeWindow("PlayerNotesEditor", 360, 300, "Player Note")
 
     f.nameText = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
     f.nameText:SetPoint("TOP", 0, -32)
@@ -402,10 +843,22 @@ local function CreateEditor()
     f.runText:SetWordWrap(false)
 
     f.picker = CreateRatingPicker(f, 28)
-    f.picker:SetPoint("TOP", f.runText, "BOTTOM", -32, -8)
+    f.picker:SetPoint("TOP", f.runText, "BOTTOM", -16, -8) -- two 28px buttons, centred
 
     f.edit = MakeEditBox(f, 290)
     f.edit:SetPoint("TOP", 0, -150)
+
+    f.shareCheck = CreateFrame("CheckButton", nil, f, "UICheckButtonTemplate")
+    f.shareCheck:SetSize(24, 24)
+    f.shareCheck:SetPoint("TOPLEFT", f.edit, "BOTTOMLEFT", -8, -2)
+    f.shareLabel = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    f.shareLabel:SetPoint("LEFT", f.shareCheck, "RIGHT", 2, 0)
+    f.shareLabel:SetText("Share my note with guild (the rating is shared either way)")
+
+    f.guildText = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    f.guildText:SetPoint("TOPLEFT", f.shareCheck, "BOTTOMLEFT", 8, -2)
+    f.guildText:SetWidth(320)
+    f.guildText:SetJustifyH("LEFT")
 
     f.save = MakeButton(f, "Save")
     f.save:SetPoint("BOTTOMRIGHT", -12, 10)
@@ -414,11 +867,13 @@ local function CreateEditor()
 
     local function Save()
         if f.picker.value == nil then
-            Print("Pick an icon first (positive, neutral or negative).")
+            Print("Pick good or bad first.")
             return
         end
         SetEntry(f.key, f.display, f.picker.value, f.edit:GetText())
+        GetEntry(f.key).shareNote = f.shareCheck:GetChecked() and true or false
         if f.unit and UnitKey(f.unit) == f.key then RecordUnit(f.unit, false, false) end
+        ShareRating(f.key)
         Print("Saved " .. f.display .. " " .. Icon(f.picker.value))
         f:Hide()
         RefreshList()
@@ -426,7 +881,9 @@ local function CreateEditor()
     f.save:SetScript("OnClick", Save)
     f.edit:SetScript("OnEnterPressed", Save)
     f.delete:SetScript("OnClick", function()
+        local had = GetEntry(f.key)
         DeleteEntry(f.key)
+        if had and had.rating then ShareDelete(f.key, f.display) end
         Print("Deleted note for " .. f.display)
         f:Hide()
         RefreshList()
@@ -436,23 +893,40 @@ end
 
 local function OpenEditor(key, display, unit)
     if not key then return end
+    if social.dirty then RebuildSocial() end
+    if social.keys[key] == "guild" then
+        Print((display or "That player") .. " is in your guild. Guildmates aren't kept in PlayerNotes.")
+        return
+    end
     editor = editor or CreateEditor()
     local e = GetEntry(key)
     if unit and e then RecordUnit(unit, false, false) end
-    editor.key, editor.display, editor.unit = key, (e and e.name) or display, unit
-    local c = e and e.classFile and RAID_CLASS_COLORS and RAID_CLASS_COLORS[e.classFile]
+    local view = GuildView(key) -- your data plus details guildmates shared
+    editor.key, editor.display, editor.unit = key, (e and e.name) or (view and view.name) or display, unit
+    local c = view and view.classFile and RAID_CLASS_COLORS and RAID_CLASS_COLORS[view.classFile]
     if not c and unit then
         local _, cf = UnitClass(unit)
         c = cf and not IsSecret(cf) and RAID_CLASS_COLORS and RAID_CLASS_COLORS[cf]
     end
     editor.nameText:SetText(editor.display)
     if c then editor.nameText:SetTextColor(c.r, c.g, c.b) else editor.nameText:SetTextColor(1, 0.82, 0) end
-    editor.infoText:SetText(e and InfoText(e) or "")
-    editor.seenText:SetText(e and SeenText(e) or "")
+    editor.infoText:SetText(view and InfoText(view) or "")
+    editor.seenText:SetText(view and SeenText(view) or "")
     editor.runText:SetText(e and LastRunText(e) or "")
     editor.picker:Set(e and e.rating)
     editor.edit:SetText(e and e.note or "")
     editor.delete:SetEnabled(e ~= nil)
+    local sharing = ShareOn()
+    editor.shareCheck:SetShown(sharing)
+    editor.shareLabel:SetShown(sharing)
+    if e then editor.shareCheck:SetChecked(ShouldShareNote(e)) else editor.shareCheck:SetChecked(PlayerNotesDB.settings.shareNotesDefault) end
+    local gtxt = GuildSummaryText(key)
+    if gtxt ~= "" then
+        gtxt = gtxt .. "\n" .. table.concat(GuildLines(key, 3), "\n")
+    elseif sharing and IsGuildKey(key) then
+        gtxt = "|cff888888Guildmate: your rating stays private.|r"
+    end
+    editor.guildText:SetText(gtxt)
     editor:Show()
 end
 
@@ -507,6 +981,7 @@ local function CreateFeedback()
             if row:IsShown() and row.member and row.picker.value ~= nil then
                 SetEntry(row.member.key, row.member.display, row.picker.value, row.edit:GetText())
                 AddRun(row.member.key, f.run) -- newly rated players get this run too
+                ShareRating(row.member.key)
                 saved = saved + 1
             end
         end
@@ -519,10 +994,11 @@ end
 
 local function ShowFeedback(members, runInfo, manual)
     local skipped = 0
-    if members and PlayerNotesDB.settings.skipFriends then
+    if members then
+        local skipFriends = PlayerNotesDB.settings.skipFriends
         local filtered = {}
         for _, m in ipairs(members) do
-            if m.friend then skipped = skipped + 1 else filtered[#filtered + 1] = m end
+            if m.guildmate or (skipFriends and m.friend) then skipped = skipped + 1 else filtered[#filtered + 1] = m end
         end
         if #filtered == 0 and skipped > 0 then
             if manual then
@@ -571,7 +1047,7 @@ end
 ---------------------------------------------------------------------------
 local LIST_ROWS = 14
 local LIST_ROW_H = 22
-local FILTERS = { "All", "Rated", "Positive", "Neutral", "Negative", "Not rated" }
+local FILTERS = { "All", "Good", "Bad", "Not rated", "Guild database" }
 local COLS = { -- header, width
     { "",             18 },
     { "Name",         120 },
@@ -584,10 +1060,8 @@ local COLS = { -- header, width
 }
 
 local function PassesFilter(e, filter)
-    if filter == "Rated" then return e.rating ~= nil end
-    if filter == "Positive" then return e.rating == 1 end
-    if filter == "Neutral" then return e.rating == 0 end
-    if filter == "Negative" then return e.rating == -1 end
+    if filter == "Good" then return e.rating == 1 end
+    if filter == "Bad" then return e.rating == -1 end
     if filter == "Not rated" then return e.rating == nil end
     return true
 end
@@ -596,25 +1070,54 @@ local function CreateList()
     local f = MakeWindow("PlayerNotesList", 760, 470, "PlayerNotes")
     f.filter = 1
 
-    f.search = MakeEditBox(f, 220)
-    f.search:SetPoint("TOPLEFT", 22, -34)
+    -- filter tabs: All / Good / Bad / Not rated / Guild database (with counts)
+    f.tabs = {}
+    local prevTab
+    for i, name in ipairs(FILTERS) do
+        local tab = MakeButton(f, name, 80)
+        tab:SetHeight(22)
+        if prevTab then tab:SetPoint("LEFT", prevTab, "RIGHT", 4, 0) else tab:SetPoint("TOPLEFT", 14, -32) end
+        tab:SetScript("OnClick", function()
+            f.filter = i
+            FauxScrollFrame_SetOffset(f.scroll, 0)
+            f.scroll:SetVerticalScroll(0)
+            f:Refresh()
+        end)
+        if name == "Good" or name == "Bad" then
+            local r = name == "Good" and 1 or -1
+            tab.ratingIcon = Icon(r, 14) .. " "
+        end
+        f.tabs[i] = tab
+        prevTab = tab
+    end
+
+    function f:UpdateTabs(counts)
+        for i, tab in ipairs(self.tabs) do
+            local name = FILTERS[i]
+            tab:SetText((tab.ratingIcon or "") .. name .. " (" .. (counts[name] or 0) .. ")")
+            local fs = tab:GetFontString()
+            tab:SetWidth(math.max(60, (fs and fs:GetStringWidth() or 60) + 24))
+            if i == self.filter then
+                tab:LockHighlight()
+                if fs then fs:SetTextColor(1, 0.82, 0) end
+            else
+                tab:UnlockHighlight()
+                if fs then fs:SetTextColor(1, 1, 1) end
+            end
+        end
+    end
+
+    f.search = MakeEditBox(f, 190)
+    f.search:SetPoint("TOPRIGHT", -22, -34)
     f.search:SetScript("OnEnterPressed", f.search.ClearFocus)
     f.search:SetScript("OnTextChanged", function() f:Refresh() end)
 
     f.searchHint = f.search:CreateFontString(nil, "OVERLAY", "GameFontDisable")
     f.searchHint:SetPoint("LEFT", 4, 0)
-    f.searchHint:SetText("Search name, guild, dungeon, note...")
-
-    f.filterBtn = MakeButton(f, "Show: All", 130)
-    f.filterBtn:SetPoint("LEFT", f.search, "RIGHT", 12, 0)
-    f.filterBtn:SetScript("OnClick", function()
-        f.filter = f.filter % #FILTERS + 1
-        f.filterBtn:SetText("Show: " .. FILTERS[f.filter])
-        f:Refresh()
-    end)
+    f.searchHint:SetText("Search...")
 
     f.count = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    f.count:SetPoint("TOPRIGHT", -20, -38)
+    f.count:SetPoint("BOTTOM", 0, 16)
 
     -- column headers
     local x = 18
@@ -678,6 +1181,12 @@ local function CreateList()
                 end
                 if #e.runs > 8 then GameTooltip:AddLine("  ...and " .. (#e.runs - 8) .. " more", 0.6, 0.6, 0.6) end
             end
+            local gsum = GuildSummaryText(self.key)
+            if gsum ~= "" then
+                GameTooltip:AddLine(" ")
+                GameTooltip:AddLine(gsum, 1, 1, 1)
+                for _, line in ipairs(GuildLines(self.key, 8)) do GameTooltip:AddLine(line, 1, 1, 1, true) end
+            end
             GameTooltip:AddLine("Click to rate or edit", 0.4, 0.8, 1)
             GameTooltip:Show()
         end)
@@ -705,7 +1214,48 @@ local function CreateList()
         self.searchHint:SetShown(q == "" and not self.search:HasFocus())
         local filter = FILTERS[self.filter]
         local data, total = {}, 0
+
+        -- counts for the tab labels
+        local counts = { All = 0, Good = 0, Bad = 0, ["Not rated"] = 0, ["Guild database"] = 0 }
+        local inDb = {}
         for k, e in pairs(PlayerNotesDB.players) do
+            counts.All = counts.All + 1
+            if e.rating == 1 then counts.Good = counts.Good + 1
+            elseif e.rating == -1 then counts.Bad = counts.Bad + 1
+            else counts["Not rated"] = counts["Not rated"] + 1 end
+            if e.rating then inDb[k] = true end
+        end
+        if PlayerNotesDB.settings.share then
+            for k in pairs(PlayerNotesDB.guild) do
+                if GuildRatings(k) then inDb[k] = true end
+            end
+        end
+        for _ in pairs(inDb) do counts["Guild database"] = counts["Guild database"] + 1 end
+        self:UpdateTabs(counts)
+        if filter == "Guild database" then
+            -- the combined guild database: everyone rated by you or a guildmate
+            local seenKeys = {}
+            local function add(k)
+                if seenKeys[k] then return end
+                seenKeys[k] = true
+                local own = PlayerNotesDB.players[k]
+                local glist = GuildRatings(k)
+                if not ((own and own.rating) or glist) then return end
+                total = total + 1
+                local v = GuildView(k)
+                local hay = strlower(k .. " " .. (v.note or "") .. " " .. (v.guild or "") .. " " .. (v.className or "") .. " " .. (v.race or ""))
+                for _, rec in ipairs(glist or {}) do hay = hay .. " " .. strlower((rec.n or "") .. " " .. (rec.who or "")) end
+                if q == "" or hay:find(q, 1, true) then
+                    local t = math.max(v.lastSeen or 0, (own and own.updated) or 0, glist and glist[1].t or 0)
+                    data[#data + 1] = { key = k, e = v, t = t, guild = glist ~= nil and not (own and own.rating) }
+                end
+            end
+            for k in pairs(PlayerNotesDB.players) do add(k) end
+            if PlayerNotesDB.settings.share then
+                for k in pairs(PlayerNotesDB.guild) do add(k) end
+            end
+        end
+        for k, e in pairs(filter == "Guild database" and {} or PlayerNotesDB.players) do
             total = total + 1
             if PassesFilter(e, filter) then
                 local dungeons = ""
@@ -738,7 +1288,12 @@ local function CreateList()
                 row.cells[3]:SetText(e.level or "?")
                 row.cells[4]:SetText(e.className or "")
                 row.cells[5]:SetText(e.guild and ("<" .. e.guild .. ">") or "")
-                row.cells[6]:SetText(e.note or "")
+                local gsum = GuildSummaryText(d.key)
+                if d.guild or ((e.note or "") == "" and gsum ~= "") then
+                    row.cells[6]:SetText(gsum)
+                else
+                    row.cells[6]:SetText(e.note or "")
+                end
                 row.cells[7]:SetText(e.runs and e.runs[1] and e.runs[1].d or "")
                 row.cells[8]:SetText(e.lastSeen and date("%d %b %y", e.lastSeen) or (e.updated and date("%d %b %y", e.updated)) or "")
                 row:Show()
@@ -864,15 +1419,31 @@ local function CheckGroup()
             local msg = Icon(e.rating, 16) .. " " .. ColorName(m.display, m.class) .. " — "
                 .. ((e.note and e.note ~= "") and e.note or RATINGS[e.rating].label)
             local lastR = e.runs and e.runs[1]
+            local gsum = GuildSummaryText(m.key)
             Print("You've grouped with this player before: " .. msg
-                .. (lastR and (" |cff888888(last run: " .. lastR.d .. ", " .. date("%d %b", lastR.t) .. ")|r") or ""))
+                .. (lastR and (" |cff888888(last run: " .. lastR.d .. ", " .. date("%d %b", lastR.t) .. ")|r") or "")
+                .. (gsum ~= "" and ("  " .. gsum) or ""))
             if PlayerNotesDB.settings.raidWarning and RaidNotice_AddMessage and RaidWarningFrame then
                 RaidNotice_AddMessage(RaidWarningFrame, msg, ChatTypeInfo["RAID_WARNING"])
             end
             if e.rating == -1 then negative = true end
+        elseif first and not (e and e.rating) and not (skipFriends and m.friend) then
+            -- you haven't rated them, but your guild has (shared ratings)
+            local glist, counts = GuildRatings(m.key)
+            if glist then
+                local latest = glist[1]
+                Print(ColorName(m.display, m.class) .. " — " .. GuildSummaryText(m.key)
+                    .. " |cff888888(latest: " .. (latest.who or "?") .. " " .. Icon(latest.r, 12)
+                    .. ((latest.n and latest.n ~= "") and (" " .. latest.n) or "") .. ")|r")
+                if counts[-1] > 0 and PlayerNotesDB.settings.raidWarning and RaidNotice_AddMessage and RaidWarningFrame then
+                    RaidNotice_AddMessage(RaidWarningFrame, ColorName(m.display, m.class) .. " — " .. GuildSummaryText(m.key), ChatTypeInfo["RAID_WARNING"])
+                end
+            end
         end
         -- first time in this group counts as one "grouped with"; later updates just refresh info
-        RecordUnit(m.unit, first, first and track)
+        if not m.guildmate then -- guildmates aren't recorded
+            RecordUnit(m.unit, first, first and track)
+        end
     end
     RefreshList()
     if negative and SOUNDKIT then
@@ -962,6 +1533,7 @@ local function UpdateInstanceState()
         -- Released spirit after dying = you're a ghost outside, not finished.
         if not UnitIsDeadOrGhost("player") then MaybePromptRun() end
     end
+    if not IsInInstance() then StartSync(false) end -- catch up on shared ratings (max every 30 min)
 end
 
 local function OnRosterChanged()
@@ -990,13 +1562,20 @@ local function AddTooltipLine(tooltip)
     if tooltip ~= GameTooltip then return end
     local _, unit = tooltip:GetUnit()
     local key = UnitKey(unit)
-    local e = key and GetEntry(key)
-    if not e then return end
-    RecordUnit(unit, false, false) -- keep level/guild fresh
+    if not key then return end
+    local e = GetEntry(key)
+    local gsum = GuildSummaryText(key)
+    if not e and gsum == "" then return end
+    if e then RecordUnit(unit, false, false) end -- keep level/guild fresh
     if PlayerNotesDB.settings.skipFriends and IsFriendOrGuildmate(unit) then return end
-    if e.rating then
+    if e and e.rating then
         tooltip:AddLine(EntryText(e), 1, 1, 1, true)
     end
+    if gsum ~= "" then
+        tooltip:AddLine(gsum, 1, 1, 1)
+        for _, line in ipairs(GuildLines(key, 3)) do tooltip:AddLine(line, 1, 1, 1, true) end
+    end
+    if not e then return end
     local seen = SeenText(e)
     if seen ~= "" then
         tooltip:AddLine("|cff33ccffPlayerNotes|r |cff888888" .. seen .. "|r", 1, 1, 1, true)
@@ -1028,6 +1607,8 @@ local function SetupMenus()
         if not key and ctx.name then key, display = KeyFromText(ctx.name, ctx.server) end
         if not key then return end
         if key == (UnitKey("player")) then return end
+        if social.dirty then RebuildSocial() end
+        if social.keys[key] == "guild" then return end -- guildmates aren't kept in PlayerNotes
         root:CreateDivider()
         root:CreateTitle("PlayerNotes")
         root:CreateButton(GetEntry(key) and "Edit player note" or "Add player note", function()
@@ -1053,6 +1634,9 @@ local function Help()
     print("  /pn print  — print all notes to chat")
     print("  /pn minimap  — show/hide the minimap button")
     print("  /pn delete Name-Realm  — remove a note")
+    print("  /pn share  — turn the shared guild database on or off (on by default)")
+    print("  /pn sharenotes  — whether new ratings share their note by default (yes by default)")
+    print("  /pn sync  — catch up with online guildmates now")
     print("  /pn check  — check whether your target counts as a friend or guildmate")
     print("  /pn friends  — show/hide friends and guildmates (rating window, tooltips, reminders)")
     print("  /pn track  — toggle recording everyone you group with (not just rated players)")
@@ -1103,7 +1687,9 @@ SlashCmdList.PLAYERNOTES = function(msg)
     elseif cmd == "delete" or cmd == "del" or cmd == "remove" then
         local key = KeyFromText(rest)
         if key and GetEntry(key) then
+            local had = GetEntry(key)
             DeleteEntry(key)
+            if had.rating then ShareDelete(key, had.name) end
             Print("Deleted note for " .. rest)
         else
             Print("No note found for " .. (rest ~= "" and rest or "?"))
@@ -1112,6 +1698,30 @@ SlashCmdList.PLAYERNOTES = function(msg)
         PlayerNotesDB.settings.hideMinimap = not PlayerNotesDB.settings.hideMinimap
         if minimapButton then minimapButton:SetShown(not PlayerNotesDB.settings.hideMinimap) end
         Print("Minimap button " .. (PlayerNotesDB.settings.hideMinimap and "hidden" or "shown"))
+    elseif cmd == "share" then
+        PlayerNotesDB.settings.share = not PlayerNotesDB.settings.share
+        if PlayerNotesDB.settings.share then
+            if not IsInGuild() then
+                Print("Guild sharing ON, but you're not in a guild. It starts when you join one.")
+            else
+                Print("Guild sharing ON. Your ratings, shared notes and player details join your guild's PlayerNotes database.")
+                StartSync(true)
+            end
+        else
+            Print("Guild sharing OFF. Nothing is sent or received, and guild ratings are hidden.")
+        end
+        RefreshList()
+    elseif cmd == "sharenotes" then
+        PlayerNotesDB.settings.shareNotesDefault = not PlayerNotesDB.settings.shareNotesDefault
+        Print("New ratings share their note by default: " .. (PlayerNotesDB.settings.shareNotesDefault and "YES" or "NO")
+            .. ". You can still tick or untick it per rating.")
+    elseif cmd == "sync" then
+        if not ShareOn() then
+            Print("Guild sharing is off. Type /pn share to turn it on.")
+        else
+            StartSync(true)
+            Print("Syncing with online guildmates" .. (IsInInstance() and " once you leave this instance." or "..."))
+        end
     elseif cmd == "check" then
         RequestSocialData()
         RebuildSocial()
@@ -1158,6 +1768,39 @@ ev:SetScript("OnEvent", function(self, event, ...)
         if s.raidWarning == nil then s.raidWarning = true end
         if s.trackAll == nil then s.trackAll = true end
         if s.skipFriends == nil then s.skipFriends = true end
+        if s.share == nil then s.share = true end
+        if s.shareNotesDefault == nil then s.shareNotesDefault = true end
+        PlayerNotesDB.guild = PlayerNotesDB.guild or {}
+        PlayerNotesDB.guildNewest = PlayerNotesDB.guildNewest or {}
+        PlayerNotesDB.deleted = PlayerNotesDB.deleted or {}
+        PlayerNotesDB.guildDeleted = PlayerNotesDB.guildDeleted or {}
+        if not s.neutralRemoved then
+            -- ratings are good or bad now: old neutral ratings become "not rated" (notes kept)
+            for _, e in pairs(PlayerNotesDB.players) do
+                if e.rating == 0 then e.rating = nil end
+            end
+            for k, g in pairs(PlayerNotesDB.guild) do
+                for rater, rec in pairs(g.by) do
+                    if rec.r == 0 then g.by[rater] = nil end
+                end
+            end
+            s.neutralRemoved = true
+        end
+        if not s.shareMigrated then
+            -- notes written before guild sharing existed stay private
+            for _, e in pairs(PlayerNotesDB.players) do
+                if e.note and e.note ~= "" and e.shareNote == nil then e.shareNote = false end
+            end
+            s.shareMigrated = true
+            C_Timer.After(8, function()
+                Print("New: your ratings are now shared with guildmates who use PlayerNotes, and theirs with you. Notes you wrote before stay private. Type /pn share to turn sharing off.")
+            end)
+        end
+        if C_ChatInfo and C_ChatInfo.RegisterAddonMessagePrefix then
+            C_ChatInfo.RegisterAddonMessagePrefix(COMM_PREFIX)
+        end
+        pcall(self.RegisterEvent, self, "CHAT_MSG_ADDON")
+        C_Timer.After(20, function() StartSync(true) end) -- give the guild roster time to load
 
         SetupTooltip()
         SetupMenus()
@@ -1180,6 +1823,9 @@ ev:SetScript("OnEvent", function(self, event, ...)
     elseif event == "GUILD_ROSTER_UPDATE" or event == "FRIENDLIST_UPDATE"
         or event == "BN_FRIEND_LIST_SIZE_CHANGED" or event == "BN_FRIEND_INFO_CHANGED" or event == "BN_CONNECTED" then
         social.dirty = true
+    elseif event == "CHAT_MSG_ADDON" then
+        local prefix, text, channel, sender = ...
+        if prefix == COMM_PREFIX then pcall(OnAddonMessage, prefix, text, channel, sender) end
     elseif event == "PLAYER_GUILD_UPDATE" then
         RequestSocialData()
     elseif event == "GROUP_ROSTER_UPDATE" then

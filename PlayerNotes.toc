@@ -1,8 +1,8 @@
 ## Interface: 16001
 ## Title: PlayerNotes
-## Notes: Rate players you group with (positive, neutral, negative + a short note) and get reminded when you meet them again.
+## Notes: Rate players you group with (good or bad + a short note) and get reminded when you meet them again.
 ## Author: mythicautopsy - The Monsoon Brigade @ Alliance PVE
-## Version: 1.4.2
+## Version: 1.5.0
 ## SavedVariables: PlayerNotesDB
 ## X-Website: https://github.com/mythicautopsy/PlayerNotes
 ## X-License: MIT
