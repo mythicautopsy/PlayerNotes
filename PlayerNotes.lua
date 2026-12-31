@@ -1210,6 +1210,7 @@ local function CreateList()
     end)
 
     function f:Refresh()
+        if social.dirty then RebuildSocial() end
         local q = strlower(strtrim(self.search:GetText() or ""))
         self.searchHint:SetShown(q == "" and not self.search:HasFocus())
         local filter = FILTERS[self.filter]
@@ -1801,6 +1802,7 @@ ev:SetScript("OnEvent", function(self, event, ...)
         end
         pcall(self.RegisterEvent, self, "CHAT_MSG_ADDON")
         C_Timer.After(20, function() StartSync(true) end) -- give the guild roster time to load
+        C_Timer.After(10, function() RebuildSocial() end) -- removes guildmates once the roster is in
 
         SetupTooltip()
         SetupMenus()
@@ -1823,6 +1825,15 @@ ev:SetScript("OnEvent", function(self, event, ...)
     elseif event == "GUILD_ROSTER_UPDATE" or event == "FRIENDLIST_UPDATE"
         or event == "BN_FRIEND_LIST_SIZE_CHANGED" or event == "BN_FRIEND_INFO_CHANGED" or event == "BN_CONNECTED" then
         social.dirty = true
+        -- re-read soon (once per burst of events) so guildmates are removed right after
+        -- the roster loads, not only the next time something happens to check it
+        if not social.rebuildQueued then
+            social.rebuildQueued = true
+            C_Timer.After(2, function()
+                social.rebuildQueued = false
+                if social.dirty then RebuildSocial() end
+            end)
+        end
     elseif event == "CHAT_MSG_ADDON" then
         local prefix, text, channel, sender = ...
         if prefix == COMM_PREFIX then pcall(OnAddonMessage, prefix, text, channel, sender) end
