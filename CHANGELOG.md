@@ -10,8 +10,9 @@
 - Syncing only happens outside instances and combat, and only sends what's new.
 - New commands: `/pn share` (turn sharing off or on), `/pn sharenotes`, `/pn sync`.
 - Ratings are now just good or bad. The neutral rating is gone: old neutral ratings become "not rated", and their notes are kept.
-- The notes list has tabs instead of the "Show:" button: All, Good, Bad, Not rated and Guild database, each with a count.
-- Guildmates are no longer kept in PlayerNotes. Anyone in your guild is removed from your notes (and from the guild database), isn't recorded when you group, and can't be rated.
+- Redesigned notes list: tabs for All, Good, Bad and Guild database (each with a count), sortable columns (click a header), class icons, striped rows, wider Guild and Note columns, "Last seen" shown as "Today", "3d ago" and so on, and a message when a view is empty.
+- PlayerNotes now only keeps players you've rated. Unrated players are removed once, and grouping no longer records people you haven't rated.
+- Guildmates are no longer kept in PlayerNotes. Anyone on your guild roster, or whose saved guild is yours, is removed from your notes and the guild database, isn't recorded when you group, and can't be rated.
 
 ## 1.4.2
 - Fixed: guildmates and friends were still getting reminders and tooltip lines. PlayerNotes now recognises them by name from your guild roster and friends lists (including Battle.net), with a guild-name check as a backup.

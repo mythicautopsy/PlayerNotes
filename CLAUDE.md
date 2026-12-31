@@ -13,8 +13,9 @@ when they group with you again, and rate your group after a dungeon.
 ## SavedVariables `PlayerNotesDB` (account-wide)
 - `players[Name-Realm]` — rating, note, level/race/class/guild, group count,
   last seen (time/place), dungeon history (keep last 15 runs).
-- `settings` — `autoFeedback`, `raidWarning`, `trackAll`, `skipFriends`, `share`,
-  `shareNotesDefault` (all default true), `shareMigrated`, `neutralRemoved`
+- `settings` — `autoFeedback`, `raidWarning`, `skipFriends`, `share`,
+  `shareNotesDefault` (all default true), `trackAll` (default false since 1.5.0;
+  `unratedRemoved` = one-time removal of unrated players), `shareMigrated`, `neutralRemoved`
   (old rating 0 -> nil on first load), plus minimap settings.
   `players[*].shareNote` = true/false per rating (nil = use shareNotesDefault; notes
   from before 1.5.0 were set to false on first load).
@@ -29,10 +30,12 @@ when they group with you again, and rate your group after a dungeon.
   inside, AND (a boss died OR 10+ minutes inside). Release-spirit doesn't count.
 - Details unreadable in combat are skipped and filled in on PLAYER_REGEN_ENABLED.
 - Bad-rated players trigger a warning sound.
-- Guildmates are never kept: PurgeGuildmates runs after each roster rebuild
+- Only rated players are kept in `players`.
+- Guildmates are never kept (on roster OR saved `guild` == your guild): PurgeGuildmates runs after each roster rebuild
   (removes them from `players` and `guild`), CheckGroup doesn't record them, the
   editor and right-click menu refuse them, the rating window always skips them.
-- Notes list filters are tabs (All / Good / Bad / Not rated / Guild database) with counts.
+- Notes list: tabs (All / Good / Bad / Guild database) with counts, sortable headers
+  (COLS ids: rating, name, level, guild, note, dungeon, seen), class icons, stripes.
 - Friends (incl. Battle.net) and guildmates are left out of the rating window,
   tooltips and group reminders (`skipFriends`, `/pn friends`); if everyone is,
   the rating window doesn't open. Their data is still recorded. Detection is

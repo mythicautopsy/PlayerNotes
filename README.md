@@ -13,9 +13,9 @@ A simpler take on "I Will Remember You": no setup, no options maze.
 - **Rate your group after a dungeon.** When you finish a dungeon, a "Rate your group" window lists everyone from the run, including people who left partway. Pick an icon and add a note for whoever you like, then save.
 - **Friends and guildmates are left out.** People on your friends list (including Battle.net friends) and members of your guild don't appear in the rating window, don't get PlayerNotes lines on their tooltips and don't trigger a reminder when they join your group. If your whole group is friends or guildmates, the rating window doesn't open at all. You can still rate them by right-clicking, and `/pn friends` turns all of this back on for them.
 - **Shared guild database.** Everyone in your guild who uses PlayerNotes builds one database together: ratings, who gave them, notes, and player details (level, race, class, guild, last seen). It syncs on its own, and you can catch up from any guildmate who's online. Guild ratings show as their own line next to yours ("Guild: 2 good, 1 bad") on tooltips, in the group reminder and in the note window, and the notes list has a "Guild database" view. New ratings share their note unless you untick "Share my note with guild"; notes written before this feature stay private. Your guildmates aren't kept in PlayerNotes at all: they can't be rated, aren't recorded, and anyone already saved is removed when they're in your guild. Type `/pn share` to turn sharing off.
-- **Player database.** Records level, race, class, guild, how many times you've grouped together, and when and where you last saw each player.
+- **Player details.** For everyone you rate, PlayerNotes keeps their level, race, class, guild, how many times you've grouped together, and when and where you last saw them. Only rated players are kept.
 - **Dungeon history.** Remembers which dungeons you've run with each player, with the date and bosses killed (last 15 runs per player).
-- **Searchable notes list.** Tabs along the top switch between All, Good, Bad, Not rated and the whole Guild database, each with a count. Search by name, guild, class, dungeon or note text. Click any row to edit.
+- **Notes list.** Tabs switch between All, Good, Bad and the whole Guild database, each with a count. Click a column header to sort (name, level, guild, note, last dungeon, last seen), search by name, guild, note or dungeon, and click any row to edit. Class icons and coloured names make it easy to scan.
 - **Tooltips.** Hovering over a player shows your rating, note, how often you've grouped and your last dungeon together.
 - **Minimap button.** Left-click opens your notes, right-click rates your current group, drag to move it.
 - Notes are shared by all characters on your account.
@@ -41,7 +41,6 @@ You can always open the window yourself with `/pn feedback`.
 | `/pn sharenotes` | Whether new ratings share their note by default (yes by default) |
 | `/pn sync` | Catch up with online guildmates now |
 | `/pn check` | Check whether your target counts as a friend or guildmate |
-| `/pn track` | Turn recording everyone you group with on or off (default on). Off means only players you rate are saved |
 | `/pn auto` | Turn the automatic after-dungeon window on or off |
 | `/pn warn` | Turn the big on-screen reminder on or off |
 | `/pn minimap` | Show or hide the minimap button |

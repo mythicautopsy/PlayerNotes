@@ -230,7 +230,7 @@ local function RebuildSocial()
             end
         end
     end)
-    if not social.purgeQueued and next(social.keys) then
+    if not social.purgeQueued and (next(social.keys) or social.guild) then
         social.purgeQueued = true
         C_Timer.After(1, function() social.purgeQueued = false; PurgeGuildmates() end)
     end
@@ -239,15 +239,21 @@ end
 -- Guildmates aren't kept in PlayerNotes: remove them (and anything shared about
 -- them) whenever the guild roster is read, so people who join your guild drop out too.
 PurgeGuildmates = function()
+    -- a guildmate = on your guild roster, OR their saved guild is your guild
+    -- (the saved guild catches anyone the roster lookup misses)
+    local myGuild = SafeVal((GetGuildInfo("player"))) or social.guild
+    if myGuild == "" then myGuild = nil end
     local removed = 0
-    for k in pairs(PlayerNotesDB.players) do
-        if social.keys[k] == "guild" then
+    for k, e in pairs(PlayerNotesDB.players) do
+        if social.keys[k] == "guild" or (myGuild and e.guild == myGuild) then
             PlayerNotesDB.players[k] = nil
             removed = removed + 1
         end
     end
-    for k in pairs(PlayerNotesDB.guild or {}) do
-        if social.keys[k] == "guild" then PlayerNotesDB.guild[k] = nil end
+    for k, g in pairs(PlayerNotesDB.guild or {}) do
+        if social.keys[k] == "guild" or (myGuild and g.info and g.info.guild == myGuild) then
+            PlayerNotesDB.guild[k] = nil
+        end
     end
     if removed > 0 then
         Print("Removed " .. removed .. " guildmate(s) from your notes. Guildmates aren't kept in PlayerNotes.")
@@ -360,6 +366,8 @@ local function IsGuildKey(key)
     if not key then return false end
     if social.dirty then RebuildSocial() end
     if social.keys[key] == "guild" then return true end
+    local e = PlayerNotesDB.players[key]
+    if e and e.guild and social.guild and e.guild == social.guild then return true end
     -- not found: the roster may be out of date (e.g. they just joined), so re-read it
     if not social.builtAt or GetTime() - social.builtAt > 30 then
         RequestSocialData()
@@ -419,7 +427,7 @@ end
 
 -- Your own details for a player count as shared details when you've rated them.
 local function OwnInfoRecord(e)
-    if not e or not e.rating then return nil end
+    if not e or not RATINGS[e.rating or 0] then return nil end
     if not (e.level or e.classFile or e.guild) then return nil end
     return { level = e.level, classFile = e.classFile, race = e.race, guild = e.guild,
              seen = e.lastSeen or e.updated or 0, at = e.lastSeen or e.updated or 0 }
@@ -567,6 +575,7 @@ end
 local function StoreInfo(display, level, classFile, race, guild, seen)
     local key, disp = KeyFromText(display)
     if not key or key == MyKey() or IsGuildKey(key) then return false end
+    if guild ~= "" and social.guild and guild == social.guild then return false end -- one of ours
     if not seen or seen <= 0 or seen > time() + 86400 then return false end
     local g = GuildEntry(key, true, disp)
     if g.info and (g.info.seen or 0) >= seen then return false end
@@ -981,7 +990,9 @@ local function CreateFeedback()
             if row:IsShown() and row.member and row.picker.value ~= nil then
                 SetEntry(row.member.key, row.member.display, row.picker.value, row.edit:GetText())
                 AddRun(row.member.key, f.run) -- newly rated players get this run too
-                ShareRating(row.member.key)
+                local m = row.member
+                if m.unit and UnitKey(m.unit) == m.key then RecordUnit(m.unit, false, false) end -- fill in level/class/guild
+                ShareRating(m.key)
                 saved = saved + 1
             end
         end
@@ -1045,37 +1056,70 @@ end
 ---------------------------------------------------------------------------
 -- UI: list of all notes (searchable, click a row to edit)
 ---------------------------------------------------------------------------
-local LIST_ROWS = 14
-local LIST_ROW_H = 22
-local FILTERS = { "All", "Good", "Bad", "Not rated", "Guild database" }
-local COLS = { -- header, width
-    { "",             18 },
-    { "Name",         120 },
-    { "Lvl",          26 },
-    { "Class",        66 },
-    { "Guild",        100 },
-    { "Note",         140 },
-    { "Last dungeon", 115 },
-    { "Last seen",    62 },
+local LIST_ROWS = 15
+local LIST_ROW_H = 24
+local LIST_W, LIST_H = 860, 520
+local FILTERS = { "All", "Good", "Bad", "Guild database" }
+-- id, header, width, justify, default sort direction (true = high to low / newest first)
+local COLS = {
+    { "rating",  "",             18,  "CENTER", true },
+    { "name",    "Name",         170, "LEFT",   false },
+    { "level",   "Lvl",          32,  "CENTER", true },
+    { "guild",   "Guild",        150, "LEFT",   false },
+    { "note",    "Note",         215, "LEFT",   false },
+    { "dungeon", "Last dungeon", 115, "LEFT",   false },
+    { "seen",    "Last seen",    70,  "LEFT",   true },
 }
+local COL_GAP = 6
 
 local function PassesFilter(e, filter)
     if filter == "Good" then return e.rating == 1 end
     if filter == "Bad" then return e.rating == -1 end
-    if filter == "Not rated" then return e.rating == nil end
     return true
 end
 
-local function CreateList()
-    local f = MakeWindow("PlayerNotesList", 760, 470, "PlayerNotes")
-    f.filter = 1
+local function SeenShort(t)
+    if not t or t == 0 then return "" end
+    local days = math.floor((time() - t) / 86400)
+    if days <= 0 then return "Today" end
+    if days == 1 then return "Yesterday" end
+    if days < 7 then return days .. "d ago" end
+    return date("%d %b", t)
+end
 
-    -- filter tabs: All / Good / Bad / Not rated / Guild database (with counts)
+local function SortValue(d, id)
+    local e = d.e
+    if id == "rating" then return e.rating or 0 end
+    if id == "name" then return strlower(e.name or d.key) end
+    if id == "level" then return e.level or 0 end
+    if id == "guild" then return strlower(e.guild or "~") end -- no guild sorts last
+    if id == "note" then return strlower((e.note and e.note ~= "") and e.note or "~") end
+    if id == "dungeon" then return strlower(e.runs and e.runs[1] and e.runs[1].d or "~") end
+    return d.t -- seen
+end
+
+local function SetClassIcon(tex, classFile)
+    local coords = classFile and CLASS_ICON_TCOORDS and CLASS_ICON_TCOORDS[classFile]
+    if coords then
+        tex:SetTexture("Interface\\TargetingFrame\\UI-Classes-Circles")
+        tex:SetTexCoord(coords[1], coords[2], coords[3], coords[4])
+        tex:Show()
+    else
+        tex:Hide()
+    end
+end
+
+local function CreateList()
+    local f = MakeWindow("PlayerNotesList", LIST_W, LIST_H, "PlayerNotes")
+    f.filter = 1
+    f.sortId, f.sortDesc = "seen", true
+
+    -- filter tabs: All / Good / Bad / Guild database (with counts)
     f.tabs = {}
     local prevTab
     for i, name in ipairs(FILTERS) do
         local tab = MakeButton(f, name, 80)
-        tab:SetHeight(22)
+        tab:SetHeight(24)
         if prevTab then tab:SetPoint("LEFT", prevTab, "RIGHT", 4, 0) else tab:SetPoint("TOPLEFT", 14, -32) end
         tab:SetScript("OnClick", function()
             f.filter = i
@@ -1083,10 +1127,8 @@ local function CreateList()
             f.scroll:SetVerticalScroll(0)
             f:Refresh()
         end)
-        if name == "Good" or name == "Bad" then
-            local r = name == "Good" and 1 or -1
-            tab.ratingIcon = Icon(r, 14) .. " "
-        end
+        if name == "Good" then tab.prefix = Icon(1, 14) .. " " end
+        if name == "Bad" then tab.prefix = Icon(-1, 14) .. " " end
         f.tabs[i] = tab
         prevTab = tab
     end
@@ -1094,9 +1136,9 @@ local function CreateList()
     function f:UpdateTabs(counts)
         for i, tab in ipairs(self.tabs) do
             local name = FILTERS[i]
-            tab:SetText((tab.ratingIcon or "") .. name .. " (" .. (counts[name] or 0) .. ")")
+            tab:SetText((tab.prefix or "") .. name .. "  |cffaaaaaa" .. (counts[name] or 0) .. "|r")
             local fs = tab:GetFontString()
-            tab:SetWidth(math.max(60, (fs and fs:GetStringWidth() or 60) + 24))
+            tab:SetWidth(math.max(70, (fs and fs:GetStringWidth() or 60) + 26))
             if i == self.filter then
                 tab:LockHighlight()
                 if fs then fs:SetTextColor(1, 0.82, 0) end
@@ -1107,57 +1149,96 @@ local function CreateList()
         end
     end
 
-    f.search = MakeEditBox(f, 190)
-    f.search:SetPoint("TOPRIGHT", -22, -34)
+    f.search = MakeEditBox(f, 210)
+    f.search:SetPoint("TOPRIGHT", -24, -34)
     f.search:SetScript("OnEnterPressed", f.search.ClearFocus)
     f.search:SetScript("OnTextChanged", function() f:Refresh() end)
-
+    f.searchIcon = f.search:CreateTexture(nil, "OVERLAY")
+    f.searchIcon:SetTexture("Interface\\Common\\UI-Searchbox-Icon")
+    f.searchIcon:SetSize(14, 14)
+    f.searchIcon:SetPoint("RIGHT", -2, -1)
     f.searchHint = f.search:CreateFontString(nil, "OVERLAY", "GameFontDisable")
     f.searchHint:SetPoint("LEFT", 4, 0)
-    f.searchHint:SetText("Search...")
+    f.searchHint:SetText("Search name, guild, note, dungeon")
 
-    f.count = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    f.count:SetPoint("BOTTOM", 0, 16)
-
-    -- column headers
-    local x = 18
+    -- column headers: click to sort, click again to reverse
+    f.headers = {}
+    local x = 20
     for _, col in ipairs(COLS) do
-        local h = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-        h:SetPoint("TOPLEFT", x, -62)
-        h:SetWidth(col[2])
-        h:SetJustifyH("LEFT")
-        h:SetText(col[1])
-        x = x + col[2] + 6
+        local id, label, width, justify, defaultDesc = col[1], col[2], col[3], col[4], col[5]
+        local h = CreateFrame("Button", nil, f)
+        h:SetSize(width + (id == "name" and 20 or 0), 18)
+        h:SetPoint("TOPLEFT", x, -66)
+        h.text = h:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+        h.text:SetAllPoints()
+        h.text:SetJustifyH(justify)
+        h:SetHighlightTexture("Interface\\QuestFrame\\UI-QuestTitleHighlight", "ADD")
+        h.label = (id == "rating") and Icon(1, 12) or label
+        h:SetScript("OnClick", function()
+            if f.sortId == id then f.sortDesc = not f.sortDesc else f.sortId, f.sortDesc = id, defaultDesc end
+            f:Refresh()
+        end)
+        h:SetScript("OnEnter", function(self)
+            GameTooltip:SetOwner(self, "ANCHOR_TOP")
+            GameTooltip:SetText("Sort by " .. (label ~= "" and strlower(label) or "rating"))
+            GameTooltip:Show()
+        end)
+        h:SetScript("OnLeave", GameTooltip_Hide)
+        h.id = id
+        f.headers[#f.headers + 1] = h
+        x = x + width + (id == "name" and 20 or 0) + COL_GAP
     end
+    f.headerLine = f:CreateTexture(nil, "ARTWORK")
+    f.headerLine:SetColorTexture(1, 0.82, 0, 0.25)
+    f.headerLine:SetHeight(1)
+    f.headerLine:SetPoint("TOPLEFT", 16, -86)
+    f.headerLine:SetPoint("TOPRIGHT", -36, -86)
 
     f.scroll = CreateFrame("ScrollFrame", "PlayerNotesListScroll", f, "FauxScrollFrameTemplate")
-    f.scroll:SetPoint("TOPLEFT", 12, -78)
-    f.scroll:SetPoint("BOTTOMRIGHT", -34, 44)
+    f.scroll:SetPoint("TOPLEFT", 12, -90)
+    f.scroll:SetPoint("BOTTOMRIGHT", -34, 48)
     f.scroll:SetScript("OnVerticalScroll", function(self, offset)
         FauxScrollFrame_OnVerticalScroll(self, offset, LIST_ROW_H, function() f:Refresh() end)
     end)
 
+    f.empty = f:CreateFontString(nil, "OVERLAY", "GameFontDisableLarge")
+    f.empty:SetPoint("CENTER", 0, 10)
+    f.empty:SetWidth(LIST_W - 120)
+
     f.rows = {}
+    local rowW = LIST_W - 56
     for i = 1, LIST_ROWS do
         local row = CreateFrame("Button", nil, f)
-        row:SetSize(715, LIST_ROW_H)
-        row:SetPoint("TOPLEFT", 16, -78 - (i - 1) * LIST_ROW_H)
+        row:SetSize(rowW, LIST_ROW_H)
+        row:SetPoint("TOPLEFT", 16, -90 - (i - 1) * LIST_ROW_H)
         row:SetHighlightTexture("Interface\\QuestFrame\\UI-QuestTitleHighlight", "ADD")
+        if i % 2 == 0 then
+            row.stripe = row:CreateTexture(nil, "BACKGROUND")
+            row.stripe:SetAllPoints()
+            row.stripe:SetColorTexture(1, 1, 1, 0.04)
+        end
 
         row.icon = row:CreateTexture(nil, "ARTWORK")
         row.icon:SetSize(16, 16)
-        row.icon:SetPoint("LEFT", 2, 0)
+        row.icon:SetPoint("LEFT", 5, 0)
 
         row.cells = {}
-        local cx = 2 + COLS[1][2] + 6
+        local cx = 4 + COLS[1][3] + COL_GAP
+        row.classIcon = row:CreateTexture(nil, "ARTWORK")
+        row.classIcon:SetSize(16, 16)
+        row.classIcon:SetPoint("LEFT", cx, 0)
         for c = 2, #COLS do
-            local fs = row:CreateFontString(nil, "OVERLAY", c == 2 and "GameFontHighlight" or "GameFontHighlightSmall")
-            fs:SetPoint("LEFT", cx, 0)
-            fs:SetWidth(COLS[c][2])
-            fs:SetJustifyH("LEFT")
+            local id, width, justify = COLS[c][1], COLS[c][3], COLS[c][4]
+            local font = (id == "name") and "GameFontHighlight"
+                or ((id == "dungeon" or id == "seen") and "GameFontDisableSmall" or "GameFontHighlightSmall")
+            local fs = row:CreateFontString(nil, "OVERLAY", font)
+            local left = cx + (id == "name" and 20 or 0)
+            fs:SetPoint("LEFT", left, 0)
+            fs:SetWidth(width)
+            fs:SetJustifyH(justify)
             fs:SetWordWrap(false)
-            row.cells[c] = fs
-            cx = cx + COLS[c][2] + 6
+            row.cells[id] = fs
+            cx = cx + width + (id == "name" and 20 or 0) + COL_GAP
         end
 
         row:SetScript("OnClick", function(self)
@@ -1170,14 +1251,14 @@ local function CreateList()
             GameTooltip:SetText(ColorName(self.display, e.classFile))
             local info = InfoText(e)
             if info ~= "" then GameTooltip:AddLine(info, 1, 1, 1) end
-            GameTooltip:AddLine(EntryText(e), 1, 1, 1, true)
+            if e.rating then GameTooltip:AddLine(EntryText(e), 1, 1, 1, true) end
             local seen = SeenText(e)
             if seen ~= "" then GameTooltip:AddLine(seen, 0.6, 0.6, 0.6, true) end
             if e.runs and #e.runs > 0 then
                 GameTooltip:AddLine(" ")
                 GameTooltip:AddLine("Dungeons together (" .. #e.runs .. "):", 1, 0.82, 0)
-                for i = 1, math.min(#e.runs, 8) do
-                    GameTooltip:AddLine("  " .. RunLine(e.runs[i]), 1, 1, 1)
+                for n = 1, math.min(#e.runs, 8) do
+                    GameTooltip:AddLine("  " .. RunLine(e.runs[n]), 1, 1, 1)
                 end
                 if #e.runs > 8 then GameTooltip:AddLine("  ...and " .. (#e.runs - 8) .. " more", 0.6, 0.6, 0.6) end
             end
@@ -1194,12 +1275,12 @@ local function CreateList()
         f.rows[i] = row
     end
 
-    f.rate = MakeButton(f, "Rate my group", 120)
-    f.rate:SetPoint("BOTTOMLEFT", 12, 10)
+    f.rate = MakeButton(f, "Rate my group", 130)
+    f.rate:SetPoint("BOTTOMLEFT", 14, 14)
     f.rate:SetScript("OnClick", function() SlashCmdList.PLAYERNOTES("feedback") end)
 
-    f.add = MakeButton(f, "Note on target", 120)
-    f.add:SetPoint("BOTTOMRIGHT", -12, 10)
+    f.add = MakeButton(f, "Note on target", 130)
+    f.add:SetPoint("BOTTOMRIGHT", -14, 14)
     f.add:SetScript("OnClick", function()
         local key, display = UnitKey("target")
         if key and not UnitIsUnit("target", "player") then
@@ -1209,21 +1290,23 @@ local function CreateList()
         end
     end)
 
+    f.count = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    f.count:SetPoint("BOTTOM", 0, 20)
+
     function f:Refresh()
         if social.dirty then RebuildSocial() end
         local q = strlower(strtrim(self.search:GetText() or ""))
         self.searchHint:SetShown(q == "" and not self.search:HasFocus())
         local filter = FILTERS[self.filter]
-        local data, total = {}, 0
+        local data = {}
 
         -- counts for the tab labels
-        local counts = { All = 0, Good = 0, Bad = 0, ["Not rated"] = 0, ["Guild database"] = 0 }
+        local counts = { All = 0, Good = 0, Bad = 0, ["Guild database"] = 0 }
         local inDb = {}
         for k, e in pairs(PlayerNotesDB.players) do
             counts.All = counts.All + 1
             if e.rating == 1 then counts.Good = counts.Good + 1
-            elseif e.rating == -1 then counts.Bad = counts.Bad + 1
-            else counts["Not rated"] = counts["Not rated"] + 1 end
+            elseif e.rating == -1 then counts.Bad = counts.Bad + 1 end
             if e.rating then inDb[k] = true end
         end
         if PlayerNotesDB.settings.share then
@@ -1233,70 +1316,89 @@ local function CreateList()
         end
         for _ in pairs(inDb) do counts["Guild database"] = counts["Guild database"] + 1 end
         self:UpdateTabs(counts)
+
+        local function matches(k, v, glist)
+            if q == "" then return true end
+            local hay = strlower(k .. " " .. (v.note or "") .. " " .. (v.guild or "") .. " " .. (v.className or "") .. " " .. (v.race or ""))
+            if v.runs then for _, r in ipairs(v.runs) do hay = hay .. " " .. strlower(r.d) end end
+            for _, rec in ipairs(glist or {}) do hay = hay .. " " .. strlower((rec.n or "") .. " " .. (rec.who or "")) end
+            return hay:find(q, 1, true) ~= nil
+        end
+
         if filter == "Guild database" then
             -- the combined guild database: everyone rated by you or a guildmate
-            local seenKeys = {}
-            local function add(k)
-                if seenKeys[k] then return end
-                seenKeys[k] = true
+            for k in pairs(inDb) do
                 local own = PlayerNotesDB.players[k]
                 local glist = GuildRatings(k)
-                if not ((own and own.rating) or glist) then return end
-                total = total + 1
                 local v = GuildView(k)
-                local hay = strlower(k .. " " .. (v.note or "") .. " " .. (v.guild or "") .. " " .. (v.className or "") .. " " .. (v.race or ""))
-                for _, rec in ipairs(glist or {}) do hay = hay .. " " .. strlower((rec.n or "") .. " " .. (rec.who or "")) end
-                if q == "" or hay:find(q, 1, true) then
+                if v and matches(k, v, glist) then
                     local t = math.max(v.lastSeen or 0, (own and own.updated) or 0, glist and glist[1].t or 0)
-                    data[#data + 1] = { key = k, e = v, t = t, guild = glist ~= nil and not (own and own.rating) }
+                    data[#data + 1] = { key = k, e = v, t = t, guildOnly = glist ~= nil and not (own and own.rating) }
                 end
             end
-            for k in pairs(PlayerNotesDB.players) do add(k) end
-            if PlayerNotesDB.settings.share then
-                for k in pairs(PlayerNotesDB.guild) do add(k) end
-            end
-        end
-        for k, e in pairs(filter == "Guild database" and {} or PlayerNotesDB.players) do
-            total = total + 1
-            if PassesFilter(e, filter) then
-                local dungeons = ""
-                if e.runs then
-                    for _, r in ipairs(e.runs) do dungeons = dungeons .. " " .. r.d end
-                end
-                local hay = strlower(k .. " " .. (e.note or "") .. " " .. (e.guild or "") .. " " .. (e.className or "") .. " " .. (e.race or "") .. dungeons)
-                if q == "" or hay:find(q, 1, true) then
-                    data[#data + 1] = { key = k, e = e, t = math.max(e.lastSeen or 0, e.updated or 0) }
+        else
+            for k, e in pairs(PlayerNotesDB.players) do
+                if PassesFilter(e, filter) then
+                    local v = GuildView(k) or e
+                    if matches(k, v, GuildRatings(k)) then
+                        data[#data + 1] = { key = k, e = v, t = math.max(e.lastSeen or 0, e.updated or 0) }
+                    end
                 end
             end
         end
-        table.sort(data, function(a, b) return a.t > b.t end)
-        self.count:SetText(#data .. " of " .. total .. " player(s)")
 
-        FauxScrollFrame_Update(self.scroll, #data, LIST_ROWS, LIST_ROW_H)
+        local id, desc = self.sortId, self.sortDesc
+        table.sort(data, function(a, b)
+            local va, vb = SortValue(a, id), SortValue(b, id)
+            if va == vb then return a.t > b.t end
+            if desc then return va > vb end
+            return va < vb
+        end)
+        for _, h in ipairs(self.headers) do
+            local arrow = (h.id == id) and (desc and " |TInterface\\Buttons\\Arrow-Down-Up:10|t" or " |TInterface\\Buttons\\Arrow-Up-Up:10|t") or ""
+            h.text:SetText(h.label .. arrow)
+        end
+
+        local shown = #data
+        self.count:SetText(shown == 1 and "1 player" or (shown .. " players"))
+        if shown == 0 then
+            if q ~= "" then
+                self.empty:SetText("No players match \"" .. q .. "\".")
+            elseif filter == "Guild database" then
+                self.empty:SetText("Nothing from your guild yet.\nRatings appear here as guildmates using PlayerNotes come online.")
+            else
+                self.empty:SetText("No ratings yet.\nRight-click a player and choose \"Add player note\",\nor rate your group after a dungeon.")
+            end
+            self.empty:Show()
+        else
+            self.empty:Hide()
+        end
+
+        FauxScrollFrame_Update(self.scroll, shown, LIST_ROWS, LIST_ROW_H)
         local offset = FauxScrollFrame_GetOffset(self.scroll)
         for i, row in ipairs(self.rows) do
             local d = data[i + offset]
             if d then
                 local e = d.e
                 row.key, row.entry, row.display = d.key, e, e.name or d.key
-                if e.rating then
+                if e.rating and RATINGS[e.rating] then
                     row.icon:SetTexture(RATINGS[e.rating].icon)
                     row.icon:Show()
                 else
                     row.icon:Hide()
                 end
-                row.cells[2]:SetText(ColorName(row.display, e.classFile))
-                row.cells[3]:SetText(e.level or "?")
-                row.cells[4]:SetText(e.className or "")
-                row.cells[5]:SetText(e.guild and ("<" .. e.guild .. ">") or "")
+                SetClassIcon(row.classIcon, e.classFile)
+                row.cells.name:SetText(ColorName(row.display, e.classFile))
+                row.cells.level:SetText(e.level or "")
+                row.cells.guild:SetText(e.guild and ("|cffd0d0d0" .. e.guild .. "|r") or "|cff666666no guild|r")
                 local gsum = GuildSummaryText(d.key)
-                if d.guild or ((e.note or "") == "" and gsum ~= "") then
-                    row.cells[6]:SetText(gsum)
+                if d.guildOnly or ((e.note or "") == "" and gsum ~= "") then
+                    row.cells.note:SetText(gsum)
                 else
-                    row.cells[6]:SetText(e.note or "")
+                    row.cells.note:SetText(e.note or "")
                 end
-                row.cells[7]:SetText(e.runs and e.runs[1] and e.runs[1].d or "")
-                row.cells[8]:SetText(e.lastSeen and date("%d %b %y", e.lastSeen) or (e.updated and date("%d %b %y", e.updated)) or "")
+                row.cells.dungeon:SetText(e.runs and e.runs[1] and e.runs[1].d or "")
+                row.cells.seen:SetText(SeenShort(d.t))
                 row:Show()
             else
                 row.key, row.entry, row.display = nil, nil, nil
@@ -1767,7 +1869,7 @@ ev:SetScript("OnEvent", function(self, event, ...)
         local s = PlayerNotesDB.settings
         if s.autoFeedback == nil then s.autoFeedback = true end
         if s.raidWarning == nil then s.raidWarning = true end
-        if s.trackAll == nil then s.trackAll = true end
+        if s.trackAll == nil then s.trackAll = false end
         if s.skipFriends == nil then s.skipFriends = true end
         if s.share == nil then s.share = true end
         if s.shareNotesDefault == nil then s.shareNotesDefault = true end
@@ -1786,6 +1888,16 @@ ev:SetScript("OnEvent", function(self, event, ...)
                 end
             end
             s.neutralRemoved = true
+        end
+        if not s.unratedRemoved then
+            -- PlayerNotes keeps only players you've rated
+            local n = 0
+            for k, e in pairs(PlayerNotesDB.players) do
+                if not e.rating then PlayerNotesDB.players[k] = nil; n = n + 1 end
+            end
+            s.trackAll = false
+            s.unratedRemoved = true
+            if n > 0 then C_Timer.After(9, function() Print("Removed " .. n .. " unrated player(s). PlayerNotes now only keeps players you've rated.") end) end
         end
         if not s.shareMigrated then
             -- notes written before guild sharing existed stay private
