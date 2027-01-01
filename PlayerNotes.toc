@@ -4,7 +4,7 @@
 ## Author: mythicautopsy - The Monsoon Brigade @ Alliance PVE
 ## Version: 1.5.0
 ## SavedVariables: PlayerNotesDB
-## X-Website: https://github.com/mythicautopsy/PlayerNotes
+## X-Website: https://github.com/fractioncode-addons/PlayerNotes
 ## X-License: MIT
 ## IconTexture: Interface\Icons\INV_Misc_Note_01
 ## AddonCompartmentFunc: PlayerNotes_OnCompartmentClick
